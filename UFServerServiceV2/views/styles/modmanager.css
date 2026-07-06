@@ -565,6 +565,39 @@ body {
   margin-bottom: 0;
 }
 
+.result-warning {
+  background-color: #2d2d30;
+  border: 1px solid #ff9800;
+  border-radius: 4px;
+  padding: 12px;
+}
+
+.result-warning h4 {
+  margin: 0 0 8px 0;
+  color: #ff9800;
+  font-size: 14px;
+}
+
+.result-warning-note {
+  margin: 0 0 12px 0;
+  color: #ccc;
+  font-size: 13px;
+}
+
+.warning-item {
+  padding: 6px 8px;
+  background-color: #1e1e1e;
+  border-radius: 4px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: #ffcc80;
+  font-family: 'Consolas', 'Courier New', monospace;
+}
+
+.warning-item:last-child {
+  margin-bottom: 0;
+}
+
 .result-error {
   text-align: center;
   color: #f44336;

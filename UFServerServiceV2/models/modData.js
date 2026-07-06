@@ -373,7 +373,7 @@ async function deleteModData(modName) {
     try {
       const assistantsCollection = db.collection("Assistants");
       const orphaned = await assistantsCollection
-        .find({ Mod: modName }, { projection: { AssistantId: 1, AssistantApiId: 1 } })
+        .find({ Mod: modName }, { projection: { AssistantApiId: 1 } })
         .toArray();
       const assistantsResult = await assistantsCollection.deleteMany({ Mod: modName });
       deleteSummary.collections['Assistants'] = assistantsResult.deletedCount;

@@ -256,6 +256,18 @@ function showResultsModal(success, summary) {
       `
       : '';
 
+    const orphanedHtml = (summary.orphanedOpenAIAssistants && summary.orphanedOpenAIAssistants.length > 0)
+      ? `
+        <div class="result-warning">
+          <h4>⚠️ OpenAI assistants not deleted</h4>
+          <p class="result-warning-note">These assistant registrations were removed, but their OpenAI-side objects were not. Delete them in the OpenAI dashboard if they are no longer needed:</p>
+          ${summary.orphanedOpenAIAssistants.map(id => `
+            <div class="warning-item">${escapeHtml(id)}</div>
+          `).join('')}
+        </div>
+      `
+      : '';
+
     resultsContent.innerHTML = `
       <div class="result-summary">
         <p class="result-mod-name">Deleted data for: <strong>${escapeHtml(summary.modName)}</strong></p>
@@ -266,6 +278,7 @@ function showResultsModal(success, summary) {
           ${collectionsHtml}
         </div>
         ${errorsHtml}
+        ${orphanedHtml}
       </div>
     `;
   } else {
