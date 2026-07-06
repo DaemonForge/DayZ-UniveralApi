@@ -13,7 +13,10 @@
  * - Chats: AI chat sessions (messages embedded)
  * - ChatSummaries: summaries of chats and assistant threads (tagged with their parent's Mod)
  * - Threads: OpenAI assistant threads (messages embedded)
- * 
+ * - Assistants: OpenAI assistant registrations (DB records only — the remote
+ *   OpenAI assistant objects referenced by AssistantApiId are NOT deleted;
+ *   orphaned AssistantApiIds are logged and returned for manual cleanup)
+ *
  * Note: Globals are managed separately via the Globals Editor and are not included here.
  */
 
@@ -206,6 +209,23 @@ async function scanInstalledMods() {
       logger.warn('Failed to scan Threads collection', { error: err.message });
     }
 
+    // 9. Scan Assistants collection (OpenAI assistant registrations, keyed by capitalized Mod)
+    try {
+      const assistantsCollection = db.collection("Assistants");
+      const assistantsMods = await assistantsCollection.aggregate([
+        { $group: { _id: "$Mod", count: { $sum: 1 } } }
+      ]).toArray();
+
+      for (const mod of assistantsMods) {
+        if (mod._id) {
+          addModData(mod._id, 'Assistants', mod.count);
+        }
+      }
+      logger.debug(`Scanned Assistants: found ${assistantsMods.length} mods`);
+    } catch (err) {
+      logger.warn('Failed to scan Assistants collection', { error: err.message });
+    }
+
     // Convert map to array and sort by mod name
     const modsArray = Array.from(modMap.values()).sort((a, b) => 
       a.modName.localeCompare(b.modName)
@@ -342,6 +362,31 @@ async function deleteModData(modName) {
     } catch (err) {
       logger.error('Failed to delete from Threads', { modName, error: err.message });
       deleteSummary.errors.push({ collection: 'Threads', error: err.message });
+    }
+
+    // 9. Delete from Assistants collection (DB registrations only)
+    // The remote OpenAI assistant objects (AssistantApiId) are intentionally NOT deleted:
+    // the per-assistant delete endpoint doesn't delete them either, and
+    // registerExistingAssistant means the remote object may be externally owned or shared.
+    // Orphaned AssistantApiIds are logged and returned so an operator can clean them up
+    // in the OpenAI dashboard if desired.
+    try {
+      const assistantsCollection = db.collection("Assistants");
+      const orphaned = await assistantsCollection
+        .find({ Mod: modName }, { projection: { AssistantId: 1, AssistantApiId: 1 } })
+        .toArray();
+      const assistantsResult = await assistantsCollection.deleteMany({ Mod: modName });
+      deleteSummary.collections['Assistants'] = assistantsResult.deletedCount;
+      deleteSummary.totalDeleted += assistantsResult.deletedCount;
+      logger.debug(`Deleted ${assistantsResult.deletedCount} documents from Assistants`);
+      const orphanedApiIds = orphaned.map(a => a.AssistantApiId).filter(Boolean);
+      if (orphanedApiIds.length > 0) {
+        deleteSummary.orphanedOpenAIAssistants = orphanedApiIds;
+        logger.warn(`Deleted ${assistantsResult.deletedCount} assistant registration(s) for ${modName}; the remote OpenAI assistants were NOT deleted and are now orphaned`, { AssistantApiIds: orphanedApiIds });
+      }
+    } catch (err) {
+      logger.error('Failed to delete from Assistants', { modName, error: err.message });
+      deleteSummary.errors.push({ collection: 'Assistants', error: err.message });
     }
 
     // Note: Globals collection is NOT deleted - it has its own dedicated editor

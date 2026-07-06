@@ -106,8 +106,9 @@ function registerDataCommands(program) {
             if (!opts.yes) {
                 warn(`This will permanently delete ALL data for mod "${mod}" across ALL collections.`);
                 info('Collections affected: Objects, Players (subdocuments), Messages, MessagesMeta,');
-                info('  PlayerMessagesStatus, Chats, ChatSummaries, Threads');
+                info('  PlayerMessagesStatus, Chats, ChatSummaries, Threads, Assistants');
                 info('Note: Globals are NOT deleted (use "ufctl globals delete" instead).');
+                info('Note: OpenAI-side assistant objects are NOT deleted, only their DB registrations.');
                 console.log('');
                 const confirmed = await confirm(`  Type "yes" to confirm deletion of "${mod}": `);
                 if (!confirmed) {
@@ -144,6 +145,14 @@ function registerDataCommands(program) {
                 }
 
                 info(`${result.totalDeleted} total document(s) deleted`);
+
+                if (result.orphanedOpenAIAssistants && result.orphanedOpenAIAssistants.length > 0) {
+                    warn('The following OpenAI assistants were unregistered but NOT deleted from OpenAI.');
+                    warn('Delete them in the OpenAI dashboard if they are no longer needed:');
+                    for (const id of result.orphanedOpenAIAssistants) {
+                        console.log(`  ${c.dim(id)}`);
+                    }
+                }
 
                 if (result.errors.length > 0) {
                     warn(`${result.errors.length} error(s):`);

@@ -141,6 +141,15 @@ module.exports = function createDirectData(dbUri, dbName) {
                 for (const m of mods) { if (m._id) addModData(m._id, 'Threads', m.count); }
             } catch { /* skip */ }
 
+            // 9. Assistants (OpenAI assistant registrations, keyed by capitalized Mod)
+            try {
+                const coll = db.collection('Assistants');
+                const mods = await coll.aggregate([
+                    { $group: { _id: '$Mod', count: { $sum: 1 } } }
+                ]).toArray();
+                for (const m of mods) { if (m._id) addModData(m._id, 'Assistants', m.count); }
+            } catch { /* skip */ }
+
             return Array.from(modMap.values()).sort((a, b) =>
                 a.modName.localeCompare(b.modName)
             );
@@ -241,6 +250,26 @@ module.exports = function createDirectData(dbUri, dbName) {
                 summary.totalDeleted += result.deletedCount;
             } catch (err) {
                 summary.errors.push({ collection: 'Threads', error: err.message });
+            }
+
+            // 9. Assistants — DB registrations only. The remote OpenAI assistant
+            // objects (AssistantApiId) are NOT deleted (ufctl has no OpenAI key,
+            // and the registration may point at an externally owned assistant).
+            // Orphaned AssistantApiIds are returned for manual cleanup.
+            try {
+                const coll = db.collection('Assistants');
+                const orphaned = await coll
+                    .find({ Mod: modName }, { projection: { AssistantApiId: 1 } })
+                    .toArray();
+                const result = await coll.deleteMany({ Mod: modName });
+                summary.collections['Assistants'] = result.deletedCount;
+                summary.totalDeleted += result.deletedCount;
+                const orphanedApiIds = orphaned.map(a => a.AssistantApiId).filter(Boolean);
+                if (orphanedApiIds.length > 0) {
+                    summary.orphanedOpenAIAssistants = orphanedApiIds;
+                }
+            } catch (err) {
+                summary.errors.push({ collection: 'Assistants', error: err.message });
             }
 
             return summary;
