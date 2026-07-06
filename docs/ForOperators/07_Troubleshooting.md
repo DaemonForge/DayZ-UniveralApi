@@ -579,7 +579,7 @@ db.Objects.countDocuments()
 db.Players.countDocuments()
 db.Globals.countDocuments()
 db.Messages.countDocuments()
-db.AIChats.countDocuments()
+db.Chats.countDocuments()
 db.Logs.countDocuments()
 
 # Check collection stats

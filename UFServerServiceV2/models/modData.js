@@ -10,9 +10,9 @@
  * - Messages: Message queue system
  * - MessagesMeta: Message queue metadata
  * - PlayerMessagesStatus: Player message status tracking
- * - AIChats: AI chat sessions
- * - AIMessages: AI chat message history
- * - AIAssistantThreads: OpenAI assistant threads
+ * - Chats: AI chat sessions (messages embedded)
+ * - ChatSummaries: summaries of chats and assistant threads (tagged with their parent's Mod)
+ * - Threads: OpenAI assistant threads (messages embedded)
  * 
  * Note: Globals are managed separately via the Globals Editor and are not included here.
  */
@@ -155,55 +155,55 @@ async function scanInstalledMods() {
       logger.warn('Failed to scan PlayerMessagesStatus collection', { error: err.message });
     }
 
-    // 6. Scan AIChats collection
+    // 6. Scan Chats collection (AI chat sessions; messages are embedded)
     try {
-      const aiChatsCollection = db.collection("AIChats");
-      const aiChatsMods = await aiChatsCollection.aggregate([
-        { $group: { _id: "$mod", count: { $sum: 1 } } }
+      const chatsCollection = db.collection("Chats");
+      const chatsMods = await chatsCollection.aggregate([
+        { $group: { _id: "$Mod", count: { $sum: 1 } } }
       ]).toArray();
-      
-      for (const mod of aiChatsMods) {
+
+      for (const mod of chatsMods) {
         if (mod._id) {
-          addModData(mod._id, 'AIChats', mod.count);
+          addModData(mod._id, 'Chats', mod.count);
         }
       }
-      logger.debug(`Scanned AIChats: found ${aiChatsMods.length} mods`);
+      logger.debug(`Scanned Chats: found ${chatsMods.length} mods`);
     } catch (err) {
-      logger.warn('Failed to scan AIChats collection', { error: err.message });
+      logger.warn('Failed to scan Chats collection', { error: err.message });
     }
 
-    // 7. Scan AIMessages collection
+    // 7. Scan ChatSummaries collection (summaries of chats and assistant threads)
     try {
-      const aiMessagesCollection = db.collection("AIMessages");
-      const aiMessagesMods = await aiMessagesCollection.aggregate([
-        { $group: { _id: "$mod", count: { $sum: 1 } } }
+      const chatSummariesCollection = db.collection("ChatSummaries");
+      const chatSummariesMods = await chatSummariesCollection.aggregate([
+        { $group: { _id: "$Mod", count: { $sum: 1 } } }
       ]).toArray();
-      
-      for (const mod of aiMessagesMods) {
+
+      for (const mod of chatSummariesMods) {
         if (mod._id) {
-          addModData(mod._id, 'AIMessages', mod.count);
+          addModData(mod._id, 'ChatSummaries', mod.count);
         }
       }
-      logger.debug(`Scanned AIMessages: found ${aiMessagesMods.length} mods`);
+      logger.debug(`Scanned ChatSummaries: found ${chatSummariesMods.length} mods`);
     } catch (err) {
-      logger.warn('Failed to scan AIMessages collection', { error: err.message });
+      logger.warn('Failed to scan ChatSummaries collection', { error: err.message });
     }
 
-    // 8. Scan AIAssistantThreads collection
+    // 8. Scan Threads collection (OpenAI assistant threads; messages are embedded)
     try {
-      const aiAssistantThreadsCollection = db.collection("AIAssistantThreads");
-      const aiAssistantThreadsMods = await aiAssistantThreadsCollection.aggregate([
-        { $group: { _id: "$mod", count: { $sum: 1 } } }
+      const threadsCollection = db.collection("Threads");
+      const threadsMods = await threadsCollection.aggregate([
+        { $group: { _id: "$Mod", count: { $sum: 1 } } }
       ]).toArray();
-      
-      for (const mod of aiAssistantThreadsMods) {
+
+      for (const mod of threadsMods) {
         if (mod._id) {
-          addModData(mod._id, 'AIAssistantThreads', mod.count);
+          addModData(mod._id, 'Threads', mod.count);
         }
       }
-      logger.debug(`Scanned AIAssistantThreads: found ${aiAssistantThreadsMods.length} mods`);
+      logger.debug(`Scanned Threads: found ${threadsMods.length} mods`);
     } catch (err) {
-      logger.warn('Failed to scan AIAssistantThreads collection', { error: err.message });
+      logger.warn('Failed to scan Threads collection', { error: err.message });
     }
 
     // Convert map to array and sort by mod name
@@ -309,40 +309,39 @@ async function deleteModData(modName) {
       deleteSummary.errors.push({ collection: 'PlayerMessagesStatus', error: err.message });
     }
 
-    // 6. Delete from AIChats collection
+    // 6. Delete from Chats collection (AI chat sessions)
     try {
-      const aiChatsCollection = db.collection("AIChats");
-      const aiChatsResult = await aiChatsCollection.deleteMany({ mod: modName });
-      deleteSummary.collections['AIChats'] = aiChatsResult.deletedCount;
-      deleteSummary.totalDeleted += aiChatsResult.deletedCount;
-      logger.debug(`Deleted ${aiChatsResult.deletedCount} documents from AIChats`);
+      const chatsResult = await db.collection("Chats").deleteMany({ Mod: modName });
+      deleteSummary.collections['Chats'] = chatsResult.deletedCount;
+      deleteSummary.totalDeleted += chatsResult.deletedCount;
+      logger.debug(`Deleted ${chatsResult.deletedCount} documents from Chats`);
     } catch (err) {
-      logger.error('Failed to delete from AIChats', { modName, error: err.message });
-      deleteSummary.errors.push({ collection: 'AIChats', error: err.message });
+      logger.error('Failed to delete from Chats', { modName, error: err.message });
+      deleteSummary.errors.push({ collection: 'Chats', error: err.message });
     }
 
-    // 7. Delete from AIMessages collection
+    // 7. Delete from ChatSummaries collection (summaries of chats and threads;
+    // each carries its parent's Mod, set at creation in aiChat.js createChatSummary)
     try {
-      const aiMessagesCollection = db.collection("AIMessages");
-      const aiMessagesResult = await aiMessagesCollection.deleteMany({ mod: modName });
-      deleteSummary.collections['AIMessages'] = aiMessagesResult.deletedCount;
-      deleteSummary.totalDeleted += aiMessagesResult.deletedCount;
-      logger.debug(`Deleted ${aiMessagesResult.deletedCount} documents from AIMessages`);
+      const chatSummariesResult = await db.collection("ChatSummaries").deleteMany({ Mod: modName });
+      deleteSummary.collections['ChatSummaries'] = chatSummariesResult.deletedCount;
+      deleteSummary.totalDeleted += chatSummariesResult.deletedCount;
+      logger.debug(`Deleted ${chatSummariesResult.deletedCount} documents from ChatSummaries`);
     } catch (err) {
-      logger.error('Failed to delete from AIMessages', { modName, error: err.message });
-      deleteSummary.errors.push({ collection: 'AIMessages', error: err.message });
+      logger.error('Failed to delete from ChatSummaries', { modName, error: err.message });
+      deleteSummary.errors.push({ collection: 'ChatSummaries', error: err.message });
     }
 
-    // 8. Delete from AIAssistantThreads collection
+    // 8. Delete from Threads collection (OpenAI assistant threads)
     try {
-      const aiAssistantThreadsCollection = db.collection("AIAssistantThreads");
-      const aiAssistantThreadsResult = await aiAssistantThreadsCollection.deleteMany({ mod: modName });
-      deleteSummary.collections['AIAssistantThreads'] = aiAssistantThreadsResult.deletedCount;
-      deleteSummary.totalDeleted += aiAssistantThreadsResult.deletedCount;
-      logger.debug(`Deleted ${aiAssistantThreadsResult.deletedCount} documents from AIAssistantThreads`);
+      const threadsCollection = db.collection("Threads");
+      const threadsResult = await threadsCollection.deleteMany({ Mod: modName });
+      deleteSummary.collections['Threads'] = threadsResult.deletedCount;
+      deleteSummary.totalDeleted += threadsResult.deletedCount;
+      logger.debug(`Deleted ${threadsResult.deletedCount} documents from Threads`);
     } catch (err) {
-      logger.error('Failed to delete from AIAssistantThreads', { modName, error: err.message });
-      deleteSummary.errors.push({ collection: 'AIAssistantThreads', error: err.message });
+      logger.error('Failed to delete from Threads', { modName, error: err.message });
+      deleteSummary.errors.push({ collection: 'Threads', error: err.message });
     }
 
     // Note: Globals collection is NOT deleted - it has its own dedicated editor

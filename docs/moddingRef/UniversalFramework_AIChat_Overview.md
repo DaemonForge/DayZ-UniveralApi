@@ -160,6 +160,7 @@ The base agent class for AI chat. Returns string responses.
 |--------|---------|----------|
 | `SystemInstructions()` | Return the system prompt | Yes |
 | `GetModel()` | Return AI model name (e.g., "gpt-4o-mini") | No |
+| `GetMod()` | Return your mod name to tag sessions for per-mod data purge | No |
 | `RegisterTools()` | Register callable tools | No |
 | `ExtraContext()` | Add dynamic context each message | No |
 | `SystemContext()` | Add static context | No |

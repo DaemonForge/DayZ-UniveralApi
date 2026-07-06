@@ -154,7 +154,7 @@ agent.Chat("Hello", this, "OnResponse");
 - The mod runs in both client and server contexts - use `GetGame().IsServer()` to check
 - REST callbacks are async - never block waiting for responses
 - Always validate status codes in callbacks before using data
-- MongoDB collections: `Objects`, `Players`, `Globals`, `AIChats`, `AIMessages`
+- MongoDB collections: `Objects`, `Players`, `Globals`, `Chats`, `ChatSummaries`, `Threads`
 
 
 

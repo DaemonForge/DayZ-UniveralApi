@@ -106,7 +106,7 @@ function registerDataCommands(program) {
             if (!opts.yes) {
                 warn(`This will permanently delete ALL data for mod "${mod}" across ALL collections.`);
                 info('Collections affected: Objects, Players (subdocuments), Messages, MessagesMeta,');
-                info('  PlayerMessagesStatus, AIChats, AIMessages, AIAssistantThreads');
+                info('  PlayerMessagesStatus, Chats, ChatSummaries, Threads');
                 info('Note: Globals are NOT deleted (use "ufctl globals delete" instead).');
                 console.log('');
                 const confirmed = await confirm(`  Type "yes" to confirm deletion of "${mod}": `);

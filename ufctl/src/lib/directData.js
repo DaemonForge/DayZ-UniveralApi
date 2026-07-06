@@ -114,31 +114,31 @@ module.exports = function createDirectData(dbUri, dbName) {
                 for (const m of mods) { if (m._id) addModData(m._id, 'PlayerMessagesStatus', m.count); }
             } catch { /* skip */ }
 
-            // 6. AIChats
+            // 6. Chats (AI chat sessions; messages are embedded)
             try {
-                const coll = db.collection('AIChats');
+                const coll = db.collection('Chats');
                 const mods = await coll.aggregate([
-                    { $group: { _id: '$mod', count: { $sum: 1 } } }
+                    { $group: { _id: '$Mod', count: { $sum: 1 } } }
                 ]).toArray();
-                for (const m of mods) { if (m._id) addModData(m._id, 'AIChats', m.count); }
+                for (const m of mods) { if (m._id) addModData(m._id, 'Chats', m.count); }
             } catch { /* skip */ }
 
-            // 7. AIMessages
+            // 7. ChatSummaries (summaries of chats and assistant threads)
             try {
-                const coll = db.collection('AIMessages');
+                const coll = db.collection('ChatSummaries');
                 const mods = await coll.aggregate([
-                    { $group: { _id: '$mod', count: { $sum: 1 } } }
+                    { $group: { _id: '$Mod', count: { $sum: 1 } } }
                 ]).toArray();
-                for (const m of mods) { if (m._id) addModData(m._id, 'AIMessages', m.count); }
+                for (const m of mods) { if (m._id) addModData(m._id, 'ChatSummaries', m.count); }
             } catch { /* skip */ }
 
-            // 8. AIAssistantThreads
+            // 8. Threads (OpenAI assistant threads; messages are embedded)
             try {
-                const coll = db.collection('AIAssistantThreads');
+                const coll = db.collection('Threads');
                 const mods = await coll.aggregate([
-                    { $group: { _id: '$mod', count: { $sum: 1 } } }
+                    { $group: { _id: '$Mod', count: { $sum: 1 } } }
                 ]).toArray();
-                for (const m of mods) { if (m._id) addModData(m._id, 'AIAssistantThreads', m.count); }
+                for (const m of mods) { if (m._id) addModData(m._id, 'Threads', m.count); }
             } catch { /* skip */ }
 
             return Array.from(modMap.values()).sort((a, b) =>
@@ -216,31 +216,31 @@ module.exports = function createDirectData(dbUri, dbName) {
                 summary.errors.push({ collection: 'PlayerMessagesStatus', error: err.message });
             }
 
-            // 6. AIChats
+            // 6. Chats (AI chat sessions)
             try {
-                const result = await db.collection('AIChats').deleteMany({ mod: modName });
-                summary.collections['AIChats'] = result.deletedCount;
+                const result = await db.collection('Chats').deleteMany({ Mod: modName });
+                summary.collections['Chats'] = result.deletedCount;
                 summary.totalDeleted += result.deletedCount;
             } catch (err) {
-                summary.errors.push({ collection: 'AIChats', error: err.message });
+                summary.errors.push({ collection: 'Chats', error: err.message });
             }
 
-            // 7. AIMessages
+            // 7. ChatSummaries (summaries of chats and threads; each carries its parent's Mod)
             try {
-                const result = await db.collection('AIMessages').deleteMany({ mod: modName });
-                summary.collections['AIMessages'] = result.deletedCount;
+                const result = await db.collection('ChatSummaries').deleteMany({ Mod: modName });
+                summary.collections['ChatSummaries'] = result.deletedCount;
                 summary.totalDeleted += result.deletedCount;
             } catch (err) {
-                summary.errors.push({ collection: 'AIMessages', error: err.message });
+                summary.errors.push({ collection: 'ChatSummaries', error: err.message });
             }
 
-            // 8. AIAssistantThreads
+            // 8. Threads (OpenAI assistant threads)
             try {
-                const result = await db.collection('AIAssistantThreads').deleteMany({ mod: modName });
-                summary.collections['AIAssistantThreads'] = result.deletedCount;
+                const result = await db.collection('Threads').deleteMany({ Mod: modName });
+                summary.collections['Threads'] = result.deletedCount;
                 summary.totalDeleted += result.deletedCount;
             } catch (err) {
-                summary.errors.push({ collection: 'AIAssistantThreads', error: err.message });
+                summary.errors.push({ collection: 'Threads', error: err.message });
             }
 
             return summary;

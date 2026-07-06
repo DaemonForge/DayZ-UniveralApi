@@ -36,24 +36,25 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 	 * @param model Optional AI model to use
 	 * @param maxHistory Optional maximum history to keep
 	 * @param allowedPlayers Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public)
+	 * @param mod Optional owning mod name, enables per-mod data purge on the server
 	 */
-	void UAIChatHandler(string systemMessage, Class obj, string funcName, string jsonSchema, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL)
+	void UAIChatHandler(string systemMessage, Class obj, string funcName, string jsonSchema, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
 	{
 		UFLog.Debug("[UAIChatHandler<T>] Creating new chat session, Model: " + model + ", MaxHistory: " + maxHistory);
-		
+
 		if (jsonSchema == "") {
 			Error("[UF] [UAIChatHandler] JSON schema is required for typed responses");
 			return;
 		}
-		
+
 		m_IsCreating = true;
 		m_JsonSchema = jsonSchema;
 		Class.CastTo(m_obj, obj);
 		m_funcName = funcName;
-		
+
 		UFLog.Debug("[UAIChatHandler<T>] Calling Create endpoint, SchemaLen: " + jsonSchema.Length().ToString());
 		// Create the chat with JSON response format
-		m_LastCallId = UF().AI().Create(systemMessage, "JSON", jsonSchema, model, maxHistory, new UFCallback<UAIChatCreateResponse>(this, "OnChatCreated"), "", allowedPlayers);
+		m_LastCallId = UF().AI().Create(systemMessage, "JSON", jsonSchema, model, maxHistory, new UFCallback<UAIChatCreateResponse>(this, "OnChatCreated"), "", allowedPlayers, mod);
 		UFLog.Debug("[UAIChatHandler<T>] Create request sent, CID: " + m_LastCallId);
 	}
 	
@@ -220,17 +221,18 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 	 * @param model Optional AI model to use
 	 * @param maxHistory Optional maximum history to keep
 	 * @param allowedPlayers Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public)
+	 * @param mod Optional owning mod name, enables per-mod data purge on the server
 	 */
-	void UStringAIChatHandler(string systemMessage, Class obj, string funcName, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL)
+	void UStringAIChatHandler(string systemMessage, Class obj, string funcName, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
 	{
 		UFLog.Debug("[UStringAIChatHandler] Creating new chat session, Model: " + model + ", MaxHistory: " + maxHistory);
 		m_IsCreating = true;
 		Class.CastTo(m_obj, obj);
 		m_funcName = funcName;
-		
+
 		UFLog.Debug("[UStringAIChatHandler] Calling Create endpoint");
 		// Create the chat with string response format
-		m_LastCallId = UF().AI().Create(systemMessage, "string", "", model, maxHistory, new UFCallback<StatusObject>(this, "OnChatCreated"), "", allowedPlayers);
+		m_LastCallId = UF().AI().Create(systemMessage, "string", "", model, maxHistory, new UFCallback<StatusObject>(this, "OnChatCreated"), "", allowedPlayers, mod);
 		UFLog.Debug("[UStringAIChatHandler] Create request sent, CID: " + m_LastCallId);
 	}
 	

@@ -46,8 +46,9 @@ class UAIChatCreateRequest extends UFObject_Base {
 	int MaxHistory;
 	string KBId;
 	autoptr array<string> AllowedPlayers;
+	string Mod;
 
-	void UAIChatCreateRequest(string systemMessage, string responseFormat, string jsonSchema = "", string model = "", int maxHistory = -1, string kbId = "", array<string> allowedPlayers = NULL) {
+	void UAIChatCreateRequest(string systemMessage, string responseFormat, string jsonSchema = "", string model = "", int maxHistory = -1, string kbId = "", array<string> allowedPlayers = NULL, string mod = "") {
 		SystemMessage = systemMessage;
 		ResponseFormat = responseFormat;
 		JsonSchema = jsonSchema;
@@ -57,6 +58,7 @@ class UAIChatCreateRequest extends UFObject_Base {
 		if (allowedPlayers) {
 			AllowedPlayers = allowedPlayers;
 		}
+		Mod = mod;
 	}
 
 	override string ToJson() {

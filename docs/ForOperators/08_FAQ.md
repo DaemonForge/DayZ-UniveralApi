@@ -214,7 +214,7 @@ If missing, the mod will add it automatically and save the config, but it's best
 | Players | Player records, Discord links, per-mod player data |
 | Globals | Server-wide mod data |
 | Messages | Message queue data |
-| AIChats | AI conversation sessions |
+| Chats / ChatSummaries / Threads | AI conversation sessions, summaries, and assistant threads |
 | Various KB collections | Knowledge base data |
 
 ### How often should I backup the database?

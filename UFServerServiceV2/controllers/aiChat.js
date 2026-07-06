@@ -726,14 +726,15 @@ function getJsonResponseFormatMessage(jsonSchema) {
  *   "JsonSchema": { ... } or a stringified JSON object, // Required if ResponseFormat is "JSON"
  *   "Model": "gpt-3.5-turbo",         // Optional
  *   "MaxHistory": 20,                 // Optional
- *   "KBId": "my_knowledge_base"       // Optional - Knowledge Base ID for enhanced chat
+ *   "KBId": "my_knowledge_base",      // Optional - Knowledge Base ID for enhanced chat
+ *   "Mod": "MyMod"                    // Optional - owning mod, enables per-mod data purge
  * }
  * Returns: { Status: "Success", ChatId: "..." }
  */
 async function runCreateChat(req, res){
     try {
         logger.info("Received create chat request", { body: req.body });
-        let { SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId, AllowedPlayers } = req.body;
+        let { SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId, AllowedPlayers, Mod } = req.body;
         if (AllowedPlayers !== undefined && !Array.isArray(AllowedPlayers)) {
             logger.warn("Invalid AllowedPlayers provided, must be an array", { AllowedPlayers });
             return res.status(400).json({ Status: "Error", Error: "AllowedPlayers must be an array of GUIDs/SteamIDs" });
@@ -755,6 +756,12 @@ async function runCreateChat(req, res){
         if (!ResponseFormat || !['string', 'JSON'].includes(ResponseFormat)) {
             logger.warn("Invalid ResponseFormat provided", { ResponseFormat });
             return res.status(400).json({ Status: "Error", Error: "ResponseFormat must be 'string' or 'JSON'" });
+        }
+        // Mod is optional, but must be a string when present: a non-string Mod would be stored
+        // verbatim and later break the per-mod scan's sort (localeCompare on a non-string).
+        if (Mod !== undefined && Mod !== null && typeof Mod !== 'string') {
+            logger.warn("Invalid Mod provided", { Mod });
+            return res.status(400).json({ Status: "Error", Error: "Mod must be a string" });
         }
         if (ResponseFormat === 'JSON' && !JsonSchema) {
             logger.warn("JsonSchema is missing for JSON response format");
@@ -791,7 +798,7 @@ async function runCreateChat(req, res){
             MaxHistory, 
             KBId: KBId || 'none' 
         });
-        const result = await createChat(SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId, AllowedPlayers);
+        const result = await createChat(SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId, AllowedPlayers, Mod);
         logger.info("Chat created successfully", { ChatId: result.ChatId, KBId: KBId || 'none' });
         return res.status(200).json({ Status: "Success", ChatId: result.ChatId });
     } catch (err) {
@@ -1288,8 +1295,9 @@ async function runSummarizeChat(req, res){
             } 
         }
         
-        // No summary exists; create a new summary record.
-        const summaryRecord = await createChatSummary(ChatId);
+        // No summary exists; create a new summary record, tagged with the chat's mod
+        // so it can be purged per-mod even after the parent chat is gone.
+        const summaryRecord = await createChatSummary(ChatId, chat.Mod);
         const { SummaryId } = summaryRecord;
         logger.info("Created summary record", { ChatId, SummaryId });
         res.status(200).json({ Status: "Pending", SummaryId, Summary: "", Error:"" });

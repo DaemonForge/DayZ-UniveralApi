@@ -31,9 +31,10 @@ class UFAIChatEndpoint extends UFBaseEndpoint {
 	 * @param cb - Callback for response handling
 	 * @param kbId - Optional Knowledge Base ID for enhanced context retrieval
 	 * @param allowedPlayers - Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public)
+	 * @param mod - Optional owning mod name, enables per-mod data purge on the server
 	 * @return Call ID or -1 on error
 	 */
-	int Create(string systemMessage, string responseFormat, string jsonSchema = "", string model = "", int maxHistory = -1, UFCallbackBase cb = NULL, string kbId = "", array<string> allowedPlayers = NULL) {
+	int Create(string systemMessage, string responseFormat, string jsonSchema = "", string model = "", int maxHistory = -1, UFCallbackBase cb = NULL, string kbId = "", array<string> allowedPlayers = NULL, string mod = "") {
 		if (!g_UFramework){
 			UFLog.Err("[UF] AI Chat Create - g_UFramework is NULL");
 			return -1;
@@ -48,7 +49,7 @@ class UFAIChatEndpoint extends UFBaseEndpoint {
 		}
 		
 		int cid = -1;
-		autoptr UAIChatCreateRequest req = new UAIChatCreateRequest(systemMessage, responseFormat, jsonSchema, model, maxHistory, kbId, allowedPlayers);
+		autoptr UAIChatCreateRequest req = new UAIChatCreateRequest(systemMessage, responseFormat, jsonSchema, model, maxHistory, kbId, allowedPlayers, mod);
 		
 		autoptr UFRestCallBackBase ncb;
 		if (cb) {

@@ -246,10 +246,15 @@ async function InstallIndexes() {
     // MessagesMeta - unique compound index for queue metadata
     let mmcollection = db.collection("MessagesMeta");
     const mmsresult = await mmcollection.createIndex(
-      { Mod: 1, Queue: 1 }, 
+      { Mod: 1, Queue: 1 },
       { unique: true }
     );
-    
+
+    // AI collections - Mod index for efficient per-mod scan/purge (models/modData.js)
+    await db.collection("Chats").createIndex({ Mod: 1 });
+    await db.collection("ChatSummaries").createIndex({ Mod: 1 });
+    await db.collection("Threads").createIndex({ Mod: 1 });
+
     global.logger.info("Successfully Created Indexes");
     returnvalue = true;
   } catch (e) {

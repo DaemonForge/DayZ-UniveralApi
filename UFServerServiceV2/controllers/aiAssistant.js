@@ -611,7 +611,9 @@ async function runSummarizeChat(req, res) {
       }
     }
     
-    const summaryRecord = await createChatSummary(ThreadId);
+    // Tag the summary with the thread's mod so it is purged with the mod's data
+    // (thread summaries live in the same ChatSummaries collection as chat summaries).
+    const summaryRecord = await createChatSummary(ThreadId, thread.Mod);
     const { SummaryId } = summaryRecord;
     logger.info(`[runSummarizeChat] Created summary record ${SummaryId} for ThreadId=${ThreadId}`);
     res.status(200).json({ Status: "Pending", SummaryId, Summary: "", Error: "" });

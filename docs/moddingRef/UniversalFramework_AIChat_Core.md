@@ -95,8 +95,9 @@ Best for **advanced scenarios** requiring direct API control.
 ```enforce
 UFAIChatEndpoint ai = UF().AI();
 
-// Create session - params: systemMessage, format, jsonSchema, model, maxHistory, callback, kbId, allowedPlayers
-int cid = ai.Create("System message", "string", "", "gpt-4o-mini", 25, callback, "");
+// Create session - params: systemMessage, format, jsonSchema, model, maxHistory, callback, kbId, allowedPlayers, mod
+// The trailing mod name (optional) tags the session so it can be purged with the mod's data.
+int cid = ai.Create("System message", "string", "", "gpt-4o-mini", 25, callback, "", NULL, "MyMod");
 
 // Restrict who can access the session (server only, GUIDs or SteamID64s, empty = public)
 ai.SetAccess(chatId, allowedPlayers);

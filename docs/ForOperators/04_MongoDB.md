@@ -307,9 +307,9 @@ Stores message queue data
 **Indexes:**
 - `{ Mod: 1, Queue: 1, createdAt: 1 }` - Efficient queue queries
 
-### AIChats / AISessions
+### Chats / ChatSummaries / Threads
 
-Stores AI chat sessions and message history (if AI features are used)
+Store AI chat sessions (messages embedded), chat/thread summaries, and OpenAI assistant threads (if AI features are used). `Chats`, `ChatSummaries`, and `Threads` each carry a `Mod` field used by the per-mod data purge (a summary copies its parent's `Mod` at creation). Documents created before the `Mod` field was added (or without a mod name passed at creation) are not purgeable per-mod — remove them by date instead (see Cleaning Old Data below).
 
 ---
 
@@ -344,7 +344,11 @@ db.Globals.stats().size
 **Remove old AI chat sessions (older than 30 days):**
 ```javascript
 use DayZ
-db.AIChats.deleteMany({
+// Delete the summaries first, then the chats. Both store createdAt.
+db.ChatSummaries.deleteMany({
+  createdAt: { $lt: new Date(Date.now() - 30*24*60*60*1000) }
+})
+db.Chats.deleteMany({
   createdAt: { $lt: new Date(Date.now() - 30*24*60*60*1000) }
 })
 ```

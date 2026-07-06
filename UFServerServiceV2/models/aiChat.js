@@ -22,9 +22,10 @@ async function getCollections() {
  * @param {string} Model - OpenAI Model to use.
  * @param {number} MaxHistory - Maximum number of Messages for context.
  * @param {string|null} KBId - Optional Knowledge Base ID for KB-enhanced chat.
+ * @param {string|null} Mod - Optional owning mod name, used for per-mod data purge.
  * @returns {Promise<{ ChatId: string }>}
  */
-async function createChat(SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId = null, AllowedPlayers = []) {
+async function createChat(SystemMessage, ResponseFormat, JsonSchema, Model, MaxHistory, KBId = null, AllowedPlayers = [], Mod = null) {
   const { client, chats } = await getCollections();
   try {
     logger.debug("Creating new chat session", { 
@@ -64,6 +65,7 @@ The knowledge base search will return relevant documents that you should use to 
       MaxHistory: MaxHistory || 20,
       KBId: KBId || null,
       AllowedPlayers: AllowedPlayers || [],
+      Mod: Mod || null,
       Messages: [],
       createdAt: new Date(),
       lastUpdated: new Date()
@@ -301,10 +303,13 @@ async function resetChat(ChatId) {
  * @returns {Promise<boolean>}
  */
 async function deleteChat(ChatId) {
-  const { client, chats } = await getCollections();
+  const { client, chats, chatSummaries } = await getCollections();
   try {
     logger.info(`Deleting chat with ChatId ${ChatId}`);
     const result = await chats.deleteOne({ ChatId });
+    // Cascade: remove any summaries for this chat so they aren't orphaned
+    // (their Mod tag would keep them purgeable, but clean them up eagerly here).
+    await chatSummaries.deleteMany({ ChatId });
     if (result.deletedCount > 0) {
       logger.info(`Chat deleted successfully for ChatId ${ChatId}`);
       return true;
@@ -378,15 +383,18 @@ async function updateChatSummaryStatus(SummaryId, Status, Summary) {
 
 /**
  * Creates a new chat summary record with status "Pending".
- * @param {string} ChatId - The chat session identifier.
+ * @param {string} ChatId - The chat/thread session identifier the summary belongs to.
+ * @param {string|null} Mod - Owning mod, copied from the parent chat/thread so summaries
+ *   can be purged per-mod without depending on the parent still existing.
  * @returns {Promise<{ SummaryId: string }>}
  */
-async function createChatSummary(ChatId) {
+async function createChatSummary(ChatId, Mod = null) {
   const { client, chatSummaries } = await getCollections();
   try {
     logger.info(`Creating chat summary for ChatId ${ChatId}`);
     const summaryData = {
       ChatId,
+      Mod: Mod || null,
       Status: "Pending",
       Summary: "",
       createdAt: new Date(),

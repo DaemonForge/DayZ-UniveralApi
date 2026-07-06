@@ -124,6 +124,9 @@ class UAIChatAgent<Class T> extends Managed {
     // Return NULL or an empty array for a public session (default).
     array<string> AllowedPlayers(){ return m_AllowedPlayers; }
 
+    // Override to tag chat sessions with your mod name, enabling per-mod data purge on the server.
+    string GetMod(){ return ""; }
+
     // ============ TOOL DISPATCH ============
     
     /**
@@ -286,7 +289,7 @@ class UAIChatAgent<Class T> extends Managed {
         UFAIChatEndpoint ai = UF().AI();
         string schema = GetSchemaForAPI();
         // Use "JSON" response format with schema
-        int cid = ai.Create(SystemInstructions(), "JSON", schema, GetModel(), m_MaxHistory, new UAIChatAgentCreateCB<T>(this, ""), m_KBId, AllowedPlayers());
+        int cid = ai.Create(SystemInstructions(), "JSON", schema, GetModel(), m_MaxHistory, new UAIChatAgentCreateCB<T>(this, ""), m_KBId, AllowedPlayers(), GetMod());
         if (cid == -1){
             Error2("[UF][UAIChatAgent<T>] CreateSession", "Failed to create AI chat session");
             CallHandlerError(m_PendingHandler, m_PendingHandlerFn, -1);
