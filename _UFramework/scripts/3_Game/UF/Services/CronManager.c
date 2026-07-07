@@ -272,6 +272,16 @@ class UCronManager extends Managed {
 	}
 	
 	/**
+	 * Count
+	 *
+	 * Returns the number of currently registered cron jobs.
+	 */
+	int Count(){
+		if (!m_CronFunctions) return 0;
+		return m_CronFunctions.Count();
+	}
+
+	/**
 	 * DebugDump
 	 *
 	 * Prints all currently registered cron jobs for debugging purposes.
@@ -350,7 +360,7 @@ class UCronFunction extends Managed {
 	// and the current call count.
 	protected Class m_obj;
 	protected string m_funcName;
-	protected Param m_params;
+	protected ref Param m_params; //owned: the caller's Param must survive until the job fires
 	protected int m_freq;
 	protected int m_nextCall;
 	protected int m_endCall = -1;  // -1 means no end time (run forever)

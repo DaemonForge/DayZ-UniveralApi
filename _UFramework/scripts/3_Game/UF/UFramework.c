@@ -267,7 +267,11 @@ class UFramework extends Managed {
 	 * @param cid Call identifier to cancel
 	 */
 	void RequestCallCancel(int cid){
-		m_CanceledCalls.Insert(cid);
+		//Only track calls that are still in flight - a cid whose callback already
+		//fired (and was cleared) would otherwise sit in m_CanceledCalls forever
+		if (cid > 0 && m_UCallBacks && m_UCallBacks.Contains(cid)){
+			m_CanceledCalls.Insert(cid);
+		}
 	}
 	
 	/**
@@ -280,9 +284,10 @@ class UFramework extends Managed {
 	 */
 	static int Post(string url)
 	{
-		RestContext ctx = RestCore().GetRestContext(url);
+		string path;
+		RestContext ctx = GetContextFor(url, path);
 		ctx.SetHeader("application/json");
-		ctx.POST(new USilentCallBack, "", "{}");
+		ctx.POST(new USilentCallBack, path, "{}");
 		return 0;
 	}
 	
@@ -303,9 +308,10 @@ class UFramework extends Managed {
 		if (!vUCBX){
 			vUCBX = new USilentCallBack;
 		}
-		RestContext ctx = RestCore().GetRestContext(url);
+		string path;
+		RestContext ctx = GetContextFor(url, path);
 		ctx.SetHeader(contentType);
-		ctx.POST(vUCBX, "", jsonString);
+		ctx.POST(vUCBX, path, jsonString);
 		return 0;
 	}
 	
@@ -330,11 +336,12 @@ class UFramework extends Managed {
 		}
 		int cid = -1;
 		if (cb){
-			RestContext ctx = RestCore().GetRestContext(url);
+			string path;
+			RestContext ctx = GetContextFor(url, path);
 			ctx.SetHeader(contentType);
 			autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
-			ctx.POST(rcb, "", jsonString);
+			ctx.POST(rcb, path, jsonString);
 			return cid;
 		}
 		return -1;
@@ -350,8 +357,9 @@ class UFramework extends Managed {
 	 */
 	static int Get(string url)
 	{
-		RestContext ctx =  RestCore().GetRestContext(url);
-		ctx.GET(new USilentCallBack, "");
+		string path;
+		RestContext ctx = GetContextFor(url, path);
+		ctx.GET(new USilentCallBack, path);
 		return 0;
 	}
 	/**
@@ -369,8 +377,9 @@ class UFramework extends Managed {
 		if (!vUCBX){
 			vUCBX = new USilentCallBack;
 		}
-		RestContext ctx =  RestCore().GetRestContext(url);
-		ctx.GET(vUCBX , "");
+		string path;
+		RestContext ctx = GetContextFor(url, path);
+		ctx.GET(vUCBX, path);
 		return 0;
 	}
 	/**
@@ -391,10 +400,11 @@ class UFramework extends Managed {
 		}
 		int cid = -1;
 		if (cb){
-			RestContext ctx =  RestCore().GetRestContext(url);
+			string path;
+			RestContext ctx = GetContextFor(url, path);
 			autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
-			ctx.GET(rcb, "");
+			ctx.GET(rcb, path);
 			return cid;
 		}
 		return -1;
@@ -604,6 +614,36 @@ class UFramework extends Managed {
 		}
 		return clCore;
 	}
+
+	/**
+	 * Returns a per-host RestContext for a full URL and outputs the path portion
+	 * to pass as the request argument of GET/POST.
+	 *
+	 * RestContexts are engine-owned and can never be freed, and GetRestContext()
+	 * caches them by exact URL string. Requesting a context for a full URL that
+	 * embeds per-request data (player GUIDs, mod names, tokens) mints a new
+	 * immortal native context per unique URL - a memory leak that grows with
+	 * player churn. Keying contexts by host only keeps the count flat.
+	 *
+	 * @param url Full request URL
+	 * @param path Out - everything from the first path slash onward ("" if none)
+	 * @return RestContext bound to the scheme://host[:port] portion of the URL
+	 */
+	static RestContext GetContextFor(string url, out string path)
+	{
+		path = "";
+		int from = 0;
+		int schemeEnd = url.IndexOf("://");
+		if (schemeEnd > -1){
+			from = schemeEnd + 3;
+		}
+		int slash = url.IndexOfFrom(from, "/");
+		if (slash == -1){
+			return RestCore().GetRestContext(url);
+		}
+		path = url.Substring(slash, url.Length() - slash);
+		return RestCore().GetRestContext(url.Substring(0, slash));
+	}
 	
 	/**
 	 * Gets the authentication token for API requests.
@@ -743,7 +783,11 @@ class UFramework extends Managed {
 			// Register centralized RPC handler with DayZGame.Event_OnRPC
 			// This eliminates the need for duplicate OnRPC overrides in PlayerBase/MissionBase
 			UFRPCHandler.Register();
-			
+
+			// Leak telemetry: these counts should stay flat across uptime.
+			// A number that climbs monotonically between restarts is a leak.
+			Cron().runEndless(600, this, "LogLeakStats");
+
 			if (m_IsServer){
 				UFrameworkConfig cfg = UFConfig();
 				if (!cfg){
@@ -1221,6 +1265,20 @@ class UFramework extends Managed {
 		return (m_CanceledCalls.Find(cid) != -1);
 	}
 	
+	/**
+	 * CRON job - logs REST/callback/cron counters every 10 minutes.
+	 * All of these should stay flat at steady state; a monotonically climbing
+	 * value pinpoints the leaking subsystem hours before RAM graphs show it.
+	 */
+	void LogLeakStats(){
+		string line = "[Stats] restContexts=" + RestCore().GetContextCount() + " pendingCallbacks=" + m_UCallBacks.Count() + " canceledCalls=" + m_CanceledCalls.Count() + " cronJobs=" + Cron().Count();
+		if (m_IsServer){
+			UFLog.Info(line);
+		} else {
+			UFLog.Debug(line);
+		}
+	}
+
 	protected void GetQRandomNumbers(){
 		if ( LastRandomNumberRequestCall != -1 )
 		{

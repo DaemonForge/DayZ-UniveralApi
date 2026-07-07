@@ -33,6 +33,15 @@ class UFRestCallBackBase : RestCallback
 	override void OnSuccess(string data, int dataSize) {
 		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call(UF().ClearCallback, m_UFid, "UFRestCallBackBase::OnSuccess");
 	};
+
+	/**
+	 * Called when a FILE() request finishes writing to disk.
+	 * FILE requests terminate here INSTEAD of OnSuccess - without this override
+	 * the registered callback would never be cleared from the framework registry.
+	 */
+	override void OnFileCreated(string fileName, int dataSize) {
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call(UF().ClearCallback, m_UFid, "UFRestCallBackBase::OnFileCreated");
+	};
 	
 	/**
 	 * Sets the call ID for this callback

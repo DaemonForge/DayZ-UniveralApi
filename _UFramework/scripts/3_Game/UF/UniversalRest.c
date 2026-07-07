@@ -4,10 +4,6 @@
  *
  * Methods:
  *
- * Api()
- *   - Returns a configured instance of RestApi.
- *   - If no instance exists, it creates a new one and configures it with a read operation timeout.
- *
  * Post(string url, string jsonString = "{}", RestCallback UCBX = NULL)
  *   - Sends a POST request to the specified URL with the provided JSON payload.
  *   - Uses a default silent callback (USilentCallBack) if none is provided.
@@ -66,25 +62,17 @@
  *   - Constructs the proper endpoint URL using the server ID.
  */
 class UniversalRest extends Managed
-{		
-	protected static RestApi Api()
-	{
-		RestApi clCore = GetRestApi();
-		if (!clCore)
-		{
-			clCore = CreateRestApi();
-			clCore.SetOption(ERestOption.ERESTOPTION_READOPERATION, UF_REST_READ_TIMEOUT);
-		}
-		return clCore;
-	}
-	
+{
 	protected static void Post(string url, string jsonString = "{}", RestCallback UCBX = NULL)
 	{
 		autoptr RestCallback vUCBX = UCBX;
 		if (!vUCBX){
 			vUCBX = new USilentCallBack;
 		}
-		RestContext ctx =  Api().GetRestContext(url);
+		//Context per host, path in the request arg - a context per full URL would mint
+		//an immortal native context per unique URL (e.g. one per player GUID via GetAuth)
+		string path;
+		RestContext ctx = UFramework.GetContextFor(url, path);
 		string token = UF().GetAuthToken();
 		if (token == "" || token == "null"){
 			// Use Print() NOT UFLog to avoid infinite loop (UFLog.SendToApi -> Post -> UFLog -> SendToApi...)
@@ -93,17 +81,18 @@ class UniversalRest extends Managed
 		ctx.SetHeader(token);
 		// Use Print() NOT UFLog to avoid infinite loop
 		// Print("[UF] [Api] POST " +  url);
-		ctx.POST(vUCBX , "", jsonString);
+		ctx.POST(vUCBX, path, jsonString);
 	}
-	
+
 	protected static void Get(string url, RestCallback UCBX = NULL)
 	{
 		autoptr RestCallback vUCBX = UCBX;
 		if (!vUCBX){
 			vUCBX = new USilentCallBack;
 		}
-		RestContext ctx =  Api().GetRestContext(url);
-		ctx.GET(vUCBX , "");
+		string path;
+		RestContext ctx = UFramework.GetContextFor(url, path);
+		ctx.GET(vUCBX, path);
 	}
 	
 	/**

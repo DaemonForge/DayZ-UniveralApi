@@ -81,6 +81,9 @@ modded class MissionGameplay extends MissionBase
 		if (m_UFVideoPlayer){
 			delete m_UFVideoPlayer;
 		}
+		//Release the Discord widget too - the global ref would otherwise keep its
+		//native widget tree alive in the main menu until the next mission start
+		m_DiscordLoggedInWidget = null;
 	}
 
 	
