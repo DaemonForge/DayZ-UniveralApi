@@ -60,8 +60,10 @@ class UAIChatAgent<Class T> extends Managed {
     protected Class m_PendingHandler;
     protected string m_PendingHandlerFn;
     
-    // Holds the current polling callback to prevent garbage collection during CallLater delay
-    protected autoptr UFCallbackBase m_PendingPollCallback;
+    // Weak handle to the current polling callback. The CallQueue holds the strong
+    // ref until the delayed poll fires; a strong ref here would leak agent+callback
+    // if the queued poll never executes (e.g. mission teardown).
+    protected UFCallbackBase m_PendingPollCallback;
     
     // Configurable poll timeout in seconds (default 90)
     protected int m_PollTimeout;
