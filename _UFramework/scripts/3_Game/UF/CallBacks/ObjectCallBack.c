@@ -78,7 +78,12 @@ class UFCallback<Class T> extends UFCallbackBase {
 	 * @param cid The call ID
 	 */
 	override void OnError(int errorCode, int cid) {
-		UFLog.Err("UFCallback OnError ErrorCode: " + UUtil.RestErrorToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		// UF_EMPTY is a normal "no data" outcome, not an error - don't spam the crash log with it
+		if (errorCode == UF_EMPTY){
+			UFLog.Debug("UFCallback OnError ErrorCode: " + UUtil.StatusToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		} else {
+			UFLog.Err("UFCallback OnError ErrorCode: " + UUtil.StatusToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		}
 		if (GetInstance() && Function != "") {
 			Param4<int, int, string, T> p = new Param4<int, int, string, T>(cid, errorCode, OID, null);
 			UFLog.Debug("" + GetInstance());
@@ -161,7 +166,12 @@ class UFCallbackLoader<Class T> extends UFCallbackBase {
 	 * @param cid The call ID
 	 */
 	override void OnError(int errorCode, int cid) {
-		UFLog.Err("UFCallbackLoader OnError ErrorCode: " + UUtil.RestErrorToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		// UF_EMPTY is a normal "no data" outcome, not an error - don't spam the crash log with it
+		if (errorCode == UF_EMPTY){
+			UFLog.Debug("UFCallbackLoader OnError ErrorCode: " + UUtil.StatusToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		} else {
+			UFLog.Err("UFCallbackLoader OnError ErrorCode: " + UUtil.StatusToString(errorCode) + "(" + errorCode + ")" + " cid:" + cid);
+		}
 		if (GetInstance() && Function != "") {
 			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, errorCode, OID, NULL));
 		}
@@ -227,7 +237,12 @@ class UJSONCallback extends UFCallbackBase {
 	 * @param cid The call ID
 	 */
 	override void OnError(int errorCode, int cid) {
-		UFLog.Err("UJSONCallback OnError  ErrorCode: " + UUtil.RestErrorToString(errorCode)+ "(" + errorCode + ")" + " cid:" + cid);
+		// UF_EMPTY is a normal "no data" outcome, not an error - don't spam the crash log with it
+		if (errorCode == UF_EMPTY){
+			UFLog.Debug("UJSONCallback OnError  ErrorCode: " + UUtil.StatusToString(errorCode)+ "(" + errorCode + ")" + " cid:" + cid);
+		} else {
+			UFLog.Err("UJSONCallback OnError  ErrorCode: " + UUtil.StatusToString(errorCode)+ "(" + errorCode + ")" + " cid:" + cid);
+		}
 		if (GetInstance() && Function != ""){
 			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, errorCode, OID, "{}"));
 		}

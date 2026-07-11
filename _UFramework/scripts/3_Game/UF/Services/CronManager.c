@@ -94,7 +94,7 @@ class UCronManager extends Managed {
 		if (currentRunTime > m_LastRunTime) {
 			checkAndRun(currentRunTime);
 			m_LastRunTime = UUtil.GetUnixInt();
-		}		
+		}
 	}
 	
 	/**
@@ -358,7 +358,14 @@ class UCronFunction extends Managed {
 	// Protected member variables storing the target object, function name, parameters,
 	// frequency of calls, next scheduled call time, end time, maximum allowed call count,
 	// and the current call count.
-	protected Class m_obj;
+	// Target storage: Managed targets go in m_objManaged - the engine auto-nulls that weak
+	// ref on destruction, so those jobs self-remove safely. Non-Managed script classes go in
+	// m_objWeak as a PLAIN weak pointer: Enforce does NOT support `ref` on the root `Class`
+	// type (holding one corrupts refcounts -> heap corruption / premature destruction, seen
+	// live 2026-07-10 as ~MissionGameplay firing inside Cron.Remove). Non-Managed registrants
+	// MUST call Cron().Remove() before they are freed (all current registrants do).
+	protected Managed m_objManaged;
+	protected Class m_objWeak;
 	protected string m_funcName;
 	protected ref Param m_params; //owned: the caller's Param must survive until the job fires
 	protected int m_freq;
@@ -380,7 +387,9 @@ class UCronFunction extends Managed {
 	 * @param params     The parameters to pass to the function (optional).
 	 */
 	void UCronFunction(int freq, Class obj, string funcName, Param params){
-		Class.CastTo(m_obj, obj);
+		if (!Class.CastTo(m_objManaged, obj)){
+			m_objWeak = obj;
+		}
 		m_funcName = funcName;
 		m_params = params;
 		m_freq = freq;
@@ -425,34 +434,38 @@ class UCronFunction extends Managed {
 	 */
 	bool shouldAttemptCall(int curTime, out Class obj, out string funcName, out Param params, out bool shouldDelete){
 		shouldDelete = false;
-		
-		// Early validity check - catches nulled weak refs BEFORE any dereference
-		// This runs every tick so dangling refs are caught immediately
-		if (!m_obj){
+
+		// Managed targets are auto-nulled by the engine on destruction; strong-held targets
+		// can never dangle. Either way this check is now safe against freed objects.
+		obj = Target();
+		if (!obj){
 			UFLog.Info("[Cron] Object for function " + m_funcName + " is null, removing cron job");
 			shouldDelete = true;
 			return false;
 		}
-		
+
 		// If the next scheduled call time is reached
 		if (m_nextCall <= curTime){
 			funcName = m_funcName;
 			params = m_params;
-			
-			// Check if object is valid BEFORE updating the schedule
-			if (!Class.CastTo(obj, m_obj)){
-				// Object is no longer valid - mark for deletion and warn
-				UFLog.Info("[Cron] Object for function " + m_funcName + " is no longer valid, removing cron job");
-				shouldDelete = true;
-				return false;
-			}
-			
+
 			// Object is valid, now update the scheduling information
 			shouldDelete = setNextbyCurent(curTime);
 			m_curCount++;
 			return true;
 		}
+		obj = NULL;
 		return false;
+	}
+
+	/**
+	 * Target
+	 *
+	 * Returns the live target object, whichever storage holds it.
+	 */
+	protected Class Target(){
+		if (m_objManaged) return m_objManaged;
+		return m_objWeak;
 	}
 	
 	/**
@@ -488,7 +501,7 @@ class UCronFunction extends Managed {
 	 * @return True if both the target object and function name match; false otherwise.
 	 */
 	bool is(Class obj, string funcName){
-		return (obj == m_obj && funcName == m_funcName);
+		return (obj == Target() && funcName == m_funcName);
 	}
 	
 	/**
@@ -499,7 +512,7 @@ class UCronFunction extends Managed {
 	 * @return True if the target object is valid; false otherwise.
 	 */
 	bool isValid(){
-		if (!m_obj) return false;
+		if (!Target()) return false;
 		return true;
 	}
 	
