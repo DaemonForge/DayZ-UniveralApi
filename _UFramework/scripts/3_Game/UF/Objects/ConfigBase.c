@@ -7,6 +7,9 @@ to start from
 
 */
 class UFConfigBase : UFRestCallBackBase {
+	// Runtime state - without this it serializes into every saved config doc
+	// (ToJson on the live object) and round-trips back on load
+	[NonSerialized()]
 	protected bool m_DataReceived = false;
 	
 	
