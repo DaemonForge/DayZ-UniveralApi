@@ -78,9 +78,11 @@ modded class MissionGameplay extends MissionBase
 		UF().Cron().Remove(this, "RequestNewAuthToken");
 		UF().Cron().Remove(this, "LogTokenStatus");
 		UF().Cron().Remove(this, "ReCheckDiscord");
-		if (m_UFVideoPlayer){
-			delete m_UFVideoPlayer;
-		}
+		// Suppress in-flight REST responses that would land after teardown
+		// (server transfer disconnect/reconnect window)
+		UF().CancelAllPendingCalls();
+		// null (not force-delete): releases the ref so the destructor runs safely
+		m_UFVideoPlayer = null;
 		//Release the Discord widget too - the global ref would otherwise keep its
 		//native widget tree alive in the main menu until the next mission start
 		m_DiscordLoggedInWidget = null;

@@ -273,6 +273,22 @@ class UFramework extends Managed {
 			m_CanceledCalls.Insert(cid);
 		}
 	}
+
+	/**
+	 * Cancels every in-flight REST callback. Called on client mission finish so
+	 * responses that straddle a server transfer (logout -> login) are suppressed
+	 * instead of firing into torn-down mission state. Each callback still resolves
+	 * (success/error/timeout), sees the cancel flag, and removes itself cleanly -
+	 * do NOT Clear() the map here, that makes every late response log a
+	 * "couldn't find call back" Error2.
+	 */
+	void CancelAllPendingCalls(){
+		if (!m_UCallBacks || m_UCallBacks.Count() == 0) return;
+		UFLog.Info("[UFramework] Canceling " + m_UCallBacks.Count() + " pending callback(s) for mission teardown");
+		foreach (int cid, UFRestCallBackBase cb : m_UCallBacks){
+			m_CanceledCalls.Insert(cid);
+		}
+	}
 	
 	/**
 	 * Sends a POST request with empty body (fire-and-forget).
