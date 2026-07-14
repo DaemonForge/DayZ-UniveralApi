@@ -8,6 +8,9 @@
  */
 class UFRestCallBackBase : RestCallback
 {
+	// Runtime call id - NonSerialized so configs extending this base don't leak
+	// it into their saved JSON docs
+	[NonSerialized()]
 	int m_UFid = -1;
 	
 	/**
