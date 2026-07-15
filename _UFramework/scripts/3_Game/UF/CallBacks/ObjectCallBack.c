@@ -439,7 +439,10 @@ class UNestedCallBack : UFRestCallBackBase
 			return;
 		}
 		if (dataSize <= 0 || data == "{}" || data == "" || data == "{ }"){
-			UFLog.Info("[UNestedCallBack] Empty data for cid=" + m_UFid + ", forwarding as UF_EMPTY");
+			//Stays Debug: UF_EMPTY is a normal "no data" outcome on every mod's first-time loads,
+			//and it still surfaces to the caller as status 204 - promoting it would bill every
+			//consumer an extra Logger POST per empty load for no added signal
+			UFLog.Debug("[UNestedCallBack] Empty data for cid=" + m_UFid + ", forwarding as UF_EMPTY");
 			GetCB().OnError(UF_EMPTY, m_UFid);
 			m_CB = NULL;
 			super.OnSuccess(data, dataSize);
