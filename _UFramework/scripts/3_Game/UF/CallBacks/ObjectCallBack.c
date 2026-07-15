@@ -86,10 +86,15 @@ class UFCallback<Class T> extends UFCallbackBase {
 			Param4<int, int, string, T> p = new Param4<int, int, string, T>(cid, errorCode, OID, null);
 			UFLog.Debug("" + GetInstance());
 			UFLog.Debug("" + this);
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, null, p);
+			if (g_Game.GameScript.CallFunctionParams(GetInstance(), Function, null, p) == -1){
+				UFLog.Err("[UFCallback] OnError dispatch FAILED cid=" + cid + " - function '" + Function + "' not found or signature mismatch on target instance");
+			}
+		} else {
+			//Instance is a weak ref - if the target died before the response, the error was silently eaten
+			UFLog.Err("[UFCallback] OnError dropped cid=" + cid + " fn='" + Function + "' - callback target instance is gone");
 		}
 	}
-	
+
 	override void OnSuccess(string jsonData, int cid) {
 		if (GetInstance() && Function != "") {
 			autoptr T obj;
@@ -123,10 +128,16 @@ class UFCallback<Class T> extends UFCallbackBase {
 							break;
 					}
 				}
-				g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, rstatus, OID, obj));
+				if (g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, rstatus, OID, obj)) == -1){
+					UFLog.Err("[UFCallback] Dispatch FAILED cid=" + cid + " - function '" + Function + "' not found or signature mismatch on target instance");
+				}
 			} else {
+				UFLog.Err("[UFCallback] JSON parse failed cid=" + cid + " fn='" + Function + "' - forwarding UF_JSONERROR. Data: " + jsonData.Substring(0, Math.Min(200, jsonData.Length())));
 				g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, UF_JSONERROR, OID, NULL));
 			}
+		} else {
+			//Instance is a weak ref - if the target died before the response, the data was silently eaten
+			UFLog.Err("[UFCallback] OnSuccess dropped cid=" + cid + " fn='" + Function + "' - callback target instance is gone");
 		}
 	}
 }
@@ -420,13 +431,15 @@ class UNestedCallBack : UFRestCallBackBase
 			return; //terminal event already handled for this request (engine double-fire)
 		}
 		if (UF().IsCallCanceled(m_UFid)){
-			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnSuccess");
+			//Info not Debug: a canceled-and-dropped response is invisible at DebugLevel INFO otherwise,
+			//making "response arrived but was canceled" indistinguishable from "response never arrived"
+			UFLog.Info("Call " + m_UFid + " response dropped - canceled before completion (OnSuccess)");
 			m_CB = NULL;
 			super.OnSuccess(data, dataSize);
 			return;
 		}
 		if (dataSize <= 0 || data == "{}" || data == "" || data == "{ }"){
-			UFLog.Debug("[UNestedCallBack] Empty data, forwarding as UF_EMPTY");
+			UFLog.Info("[UNestedCallBack] Empty data for cid=" + m_UFid + ", forwarding as UF_EMPTY");
 			GetCB().OnError(UF_EMPTY, m_UFid);
 			m_CB = NULL;
 			super.OnSuccess(data, dataSize);
