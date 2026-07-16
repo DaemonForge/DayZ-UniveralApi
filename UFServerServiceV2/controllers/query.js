@@ -1,7 +1,7 @@
 const { Router } = require("express");
-const { MongoClient } = require("mongodb");
+const { getDb } = require('../models/db');
 
-const { isArray, isObject, CleanRegEx, GenerateLimiter, createLogger, findDangerousQueryOperator, accessGrants } = require('../utils');
+const { isArray, isObject, CleanRegEx, GenerateLimiter, createLogger, findDangerousQueryOperator, accessGrants, buildUpdateDoc, processValue } = require('../utils');
 const logger = createLogger(global.logger, 'DB.query');
 const { getAnalyzer } = require('../models/queryAnalyzer');
 
@@ -17,14 +17,28 @@ router.use(GenerateLimiter(global.config.RequestLimitQuery || 400, 10));
  * Post: /[Collection]/[Mod]
  * 
  */
-router.post('/:mod', (req, res) => {
+// These handlers are async; awaiting them here (with a catch) means a throw
+// before the inner try - e.g. a non-string Query, or GetCollection() returning
+// undefined - becomes a response instead of an unhandled rejection that hangs
+// the request forever.
+router.post('/:mod', async (req, res) => {
     logger.info(`Query request received`, { mod: req.params.mod });
-    runQuery(req, res, req.params.mod, req.headers['auth-key'], GetCollection(req.baseUrl));
+    try {
+        await runQuery(req, res, req.params.mod, req.headers['auth-key'], GetCollection(req.baseUrl));
+    } catch (err) {
+        logger.error(`Unhandled error in query route: ${err.message}`, { error: err });
+        if (!res.headersSent) res.status(500).json({ Status: "Error", Count: 0, Results: [] });
+    }
 });
 
-router.post('/Update/:mod', (req, res) => {
+router.post('/Update/:mod', async (req, res) => {
     logger.info(`Query update request received`, { mod: req.params.mod });
-    runUpdateFromQuery(req, res, req.params.mod, req.headers['auth-key'], GetCollection(req.baseUrl));
+    try {
+        await runUpdateFromQuery(req, res, req.params.mod, req.headers['auth-key'], GetCollection(req.baseUrl));
+    } catch (err) {
+        logger.error(`Unhandled error in query update route: ${err.message}`, { error: err });
+        if (!res.headersSent) res.status(500).json({ Status: "Error", Count: 0 });
+    }
 });
 
 function GetCollection(URL) {
@@ -40,24 +54,20 @@ async function runQuery(req, res, mod, auth, COLL) {
     const isServer = CheckServerAuth(auth);
     if (isServer || ((await CheckAuth(auth)) && COLL === "Objects")) {
         var RawData = req.body;
-        
+
         // Enhanced logging for territory duplication debugging
         logger.info(`[QUERY] Query request started`, {
             mod,
             collection: COLL,
-            queryPreview: RawData.Query ? RawData.Query.substring(0, 200) : 'empty',
+            queryPreview: (typeof RawData.Query === 'string') ? RawData.Query.substring(0, 200) : 'empty',
             timestamp: new Date().toISOString()
         });
-        
-        const client = new MongoClient(global.config.DBServer);
+
+        // Declared out here so the catch block can reference `query` for logging.
+        let query, orderBy;
         try {
-
-            // Connect the client to the server
-            await client.connect();
-
-            const db = client.db(global.config.DB);
+            const db = await getDb();
             let collection = db.collection(COLL);
-            let query, orderBy;
             try {
                 query = JSON.parse(RawData.Query);
             } catch (e) {
@@ -208,8 +218,6 @@ async function runQuery(req, res, mod, auth, COLL) {
                 error: err,
             });
             res.status(200).json({ Status: "Error", Count: 0, Results: [] });
-        } finally {
-            await client.close();
         }
     } else {
         logger.warn("Authentication failed during query", { mod });
@@ -221,9 +229,8 @@ async function runUpdateFromQuery(req, res, mod, auth, COLL) {
     const isServer = CheckServerAuth(auth);
     if (isServer || ((await CheckAuth(auth)) && global.config.AllowClientWrite)) {
         let RawData = req.body;
-        const client = new MongoClient(global.config.DBServer);
         try {
-            await client.connect();
+            const db = await getDb();
             let query, orderBy;
             try {
                 query = JSON.parse(RawData.Query.Query);
@@ -271,45 +278,24 @@ async function runUpdateFromQuery(req, res, mod, auth, COLL) {
             if (COLL === "Objects" && !isServer) {
                 query = buildObjectPermissionClause(query, AuthPlayerGuid(auth), false);
             }
+            // Players query-updates from a player token may only touch that player's
+            // own document. Server auth is unrestricted. Without this, a player with
+            // AllowClientWrite enabled could updateMany across every player document.
+            if (COLL === "Players" && !isServer) {
+                query = { "$and": [ query, { GUID: AuthPlayerGuid(auth) } ] };
+            }
             let element = RawData.Element;
             let operation = RawData.Operation || "set";
-            let StringData;
-            if (isObject(RawData.Value)) {
-                StringData = JSON.stringify(RawData.Value);
-            } else if (isArray(RawData.Value)) {
-                StringData = JSON.stringify(RawData.Value);
-            } else if (`${RawData.Value}`.match(/^-?(0|[1-9]\d*)(\.\d+)?$/g)) {
-                StringData = RawData.Value * 1;
-            } else {
-                StringData = RawData.Value;
-            }
-            const db = client.db(global.config.DB);
             let collection = db.collection(COLL);
             const options = { upsert: false };
 
-            let jsonString = `{ "data.${element}": ${StringData} }`;
-            let updateDocValue;
-            try { 
-                updateDocValue = JSON.parse(jsonString);
-            } catch (e) {
-                jsonString = `{ "data.${element}": "${StringData}" }`;
-                updateDocValue = JSON.parse(jsonString);
-            }
-            let updateDoc = { $set: updateDocValue };
-
-            if (operation === "pull") {
-                updateDoc = { $pull: updateDocValue };
-            } else if (operation === "push") {
-                updateDoc = { $push: updateDocValue };
-            } else if (operation === "unset") {
-                updateDoc = { $unset: updateDocValue };
-            } else if (operation === "mul") {
-                updateDoc = { $mul: updateDocValue };
-            } else if (operation === "rename") {
-                updateDoc = { $rename: updateDocValue };
-            } else if (operation === "pullAll") {
-                updateDoc = { $pullAll: updateDocValue };
-            }
+            // Build the update with a computed key (buildUpdateDoc), NOT a
+            // string-concatenated JSON document. The old `{ "data.${element}": ... }`
+            // template let a crafted Element (e.g. `x": 1, "AllowedPlayers`) inject
+            // sibling top-level fields and tamper with Secure-Objects access control.
+            // ReturnCol ("data" for Objects, the mod name for Players) keeps writes
+            // in the same namespace the read path looks in.
+            const updateDoc = buildUpdateDoc(ReturnCol, element, operation, processValue(RawData.Value));
 
             // Query-based update: apply to ALL documents matching the query,
             // not just the first one.
@@ -330,8 +316,6 @@ async function runUpdateFromQuery(req, res, mod, auth, COLL) {
         } catch (err) {
             logger.error(`Error during update operation: ${err.message}`, { error: err });
             res.status(200).json({ Status: "Error", Element: RawData.Element, Mod: mod, Count: 0 });
-        } finally {
-            await client.close();
         }
     } else {
         logger.warn("Authentication failed during update", { mod, url: req.url });

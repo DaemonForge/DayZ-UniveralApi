@@ -302,7 +302,10 @@ router.post('/Download/:TTSId', requirePlayerOrServerAuth, async (req, res) => {
 */
 async function processAudioClip(jobId, voiceId, message, instructions, staticLevel, visualMode) {
   try {
-    const hash = crypto.createHash('sha512').update(message + instructions).digest('hex');
+    // Include voiceId in the cache key (a clip generated with one voice must not
+    // be served for a request specifying a different voice), and delimit fields
+    // with a NUL so "ab"+"c" can't collide with "a"+"bc".
+    const hash = crypto.createHash('sha512').update([voiceId, message, instructions].join('\u0000')).digest('hex');
     const mp3Filename = hash + ".mp3";
     const mp3FilePath = path.join(audioCachePath, mp3Filename);
     const standardizedAudioFilename = "std_" + hash + ".wav";

@@ -54,19 +54,11 @@ async function runSave(req, res) {
     
     try {
         const modData = req.body;
-        let result;
-        const playerExistsFlag = await playerExists(GUID);
-        
-        if (playerExistsFlag) {
-            logger.debug(`Updating existing player mod data`, { GUID, mod });
-            result = await updatePlayerModData(GUID, mod, modData);
-        } else {
-            logger.info(`Creating new player record`, { GUID, mod });
-            const newDoc = { GUID, [mod]: modData };
-            result = await newPlayer(GUID, newDoc);
-        }
-        
-        logger.info(`Player data saved successfully`, { GUID, mod, isNewPlayer: !playerExistsFlag });
+        // updatePlayerModData upserts, so this is a single atomic op that creates
+        // the player document if it doesn't exist - no check-then-insert race.
+        const result = await updatePlayerModData(GUID, mod, modData);
+
+        logger.info(`Player data saved successfully`, { GUID, mod });
         return res.json(result);
     } catch (err) {
         logger.error(`Error saving player data for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
@@ -80,10 +72,10 @@ async function runSave(req, res) {
 async function runUpdate(req, res) {
     const GUID = NormalizeToGUID(req.params.GUID);
     const mod = req.params.mod;
+    const { Element, Operation, Value } = req.body || {};
     logger.info(`Player update request`, { GUID, mod, Element, Operation });
-    
+
     try {
-        const { Element, Operation, Value } = req.body;
         logger.debug('Request body for update', { Element, Operation, Value });
         if (!Element || !Operation || Value === undefined) {
             logger.warn(`Invalid update payload for GUID ${GUID} and mod ${mod}`, { GUID, mod, body: req.body });
@@ -97,7 +89,7 @@ async function runUpdate(req, res) {
         logger.info(`Player field ${Element} updated successfully for GUID ${GUID} and mod ${mod}`, { GUID, mod, Element });
         return res.json(result);
     } catch (err) {
-        logger.error(`Error updating player field ${req.body.Element} for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
+        logger.error(`Error updating player field ${Element} for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
         return res.status(500).json({ error: err.message });
     }
 }
@@ -143,20 +135,11 @@ async function runSavePublic(req, res) {
         logger.debug(`Using public mod key for save: ${publicMod}`, { GUID, mod });
         const modData = req.body;
         logger.debug('Request body for public save', { modData });
-        let result;
-        const playerExistsFlag = await playerExists(GUID);
-        logger.debug(`playerExists returned ${playerExistsFlag} for GUID ${GUID}`, { GUID });
-        
-        if (playerExistsFlag) {
-            logger.debug(`Updating existing public player data for GUID ${GUID} and mod ${mod}`, { GUID, mod });
-            result = await updatePlayerModData(GUID, publicMod, modData);
-        } else {
-            logger.info(`Creating new player with public data for GUID ${GUID} and mod ${mod}`, { GUID, mod });
-            const newDoc = { GUID, [publicMod]: modData };
-            result = await newPlayer(GUID, newDoc);
-        }
-        
-        logger.info(`Public player data saved successfully for GUID ${GUID} and mod ${mod} (isNewPlayer: ${!playerExistsFlag})`, { GUID, mod, isNewPlayer: !playerExistsFlag });
+        // updatePlayerModData upserts, so this atomically creates the player
+        // document if needed - no check-then-insert race.
+        const result = await updatePlayerModData(GUID, publicMod, modData);
+
+        logger.info(`Public player data saved successfully for GUID ${GUID} and mod ${mod}`, { GUID, mod });
         logger.debug('runSavePublic result', { result });
         return res.json(result);
     } catch (err) {

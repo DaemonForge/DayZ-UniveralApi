@@ -46,15 +46,20 @@ async function getPlayer(GUID) {
  * @param {string} mod - The name of the mod data to retrieve.
  * @returns {Promise<Object|null>} - The mod-specific data for the player, or null if not found.
  */
-async function getPlayerModData(GUID, mod) {
+async function getPlayerModData(GUID, mod, keyOverride) {
     const player = await getPlayer(GUID);
     try {
         if (player) {
-            for (const [key, value] of Object.entries(player)) {
-                if (key === mod) {
-                    logger.info(`Retrieving mod data for mod: ${mod} and GUID: ${GUID}`);
-                    return value;
-                }
+            // Resolve the stored value at `key`, which may be a dotted path.
+            // Public data is stored nested under "Public.<mod>" (see
+            // updatePlayerModData with $set on a dotted key), so PublicLoad must
+            // pass keyOverride = "Public.<mod>" to read it - and must NOT fall
+            // through to the private top-level player[mod] value.
+            const key = keyOverride || mod;
+            const value = String(key).split('.').reduce((o, k) => (o == null ? undefined : o[k]), player);
+            if (value !== undefined) {
+                logger.info(`Retrieving mod data for key: ${key} and GUID: ${GUID}`);
+                return value;
             }
         }
         return null;
@@ -126,7 +131,10 @@ async function updatePlayerModData(GUID, mod, modData) {
     const collection = await getCollection();
     try {
         const updateDoc = { $set: { [mod]: modData } };
-        const result = await collection.updateOne({ GUID }, updateDoc);
+        // Upsert so saving for a not-yet-existing player is a single atomic op
+        // instead of a check-then-insert race (which created duplicate player
+        // documents under concurrent joins in cluster mode).
+        const result = await collection.updateOne({ GUID }, updateDoc, { upsert: true });
         logger.info(`Updated player mod data for GUID: ${GUID}, mod: ${mod}. Matched count: ${result.matchedCount}`);
         return result;
     } catch (err) {
@@ -269,17 +277,11 @@ async function saveAuthToken(GUID, auth) {
             throw new Error('Missing AUTH token');
         }
         
-        let result;    
-        let AUTH = await createHash('sha256').update(auth).digest('base64');    
-        if ((await playerExists(GUID))) {
-            logger.debug(`Updating existing player with AUTH token for GUID: ${GUID}`);
-            result = await updatePlayer(GUID, { AUTH });
-        } else {
-            logger.info(`Creating new player with AUTH token for GUID: ${GUID}`);
-            const newDoc = { GUID, AUTH };
-            result = await newPlayer(GUID, newDoc);
-        }
-        
+        let AUTH = await createHash('sha256').update(auth).digest('base64');
+        // Single atomic upsert instead of check-then-insert (which raced two
+        // concurrent first-time logins into duplicate player documents).
+        await updatePlayer(GUID, { AUTH }, { upsert: true });
+
         logger.info(`AUTH token saved successfully for GUID: ${GUID}`);
         return true;
     } catch (err) {

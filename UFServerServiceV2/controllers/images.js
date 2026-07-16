@@ -12,9 +12,6 @@ const { createLogger, NormalizeToGUID, ensureDirExsist } = require('../utils');
 const { requireServerAuth, requirePlayerOrServerAuth } = require('../auth/utils');
 const logger = createLogger(global.logger, 'images');
 
-// Import your Mongoose model for storing images.
-//const SaveImage = require('../models/images').SaveImage;
-
 // Import the Discord utility function.
 const { GetDiscordObj } = require('../discord/dsUtils.js');
 const crypto = require('crypto');
@@ -127,28 +124,52 @@ detectImageConversionTool();
 /*
     Helper: downloadFile
 */
+const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024; // 25 MB cap
+const DOWNLOAD_TIMEOUT_MS = 20000;
+
 function downloadFile(fileUrl, destination) {
      const client = fileUrl.startsWith('https') ? https : http;
      return new Promise((resolve, reject) => {
-          client.get(fileUrl, (response) => {
-                if (response.statusCode !== 200) {
-                     logger.warn(`downloadFile: Failed to download file. HTTP Status Code: ${response.statusCode}`);
-                     return reject(new Error(`Failed to download file. HTTP Status Code: ${response.statusCode}`));
-                }
-                const file = fs.createWriteStream(destination);
-                response.pipe(file);
-                file.on('finish', () => {
-                     logger.debug(`downloadFile: File downloaded to ${destination}`);
-                     file.close(resolve);
-                });
-                file.on('error', (err) => {
+          // Settle exactly once. The original code only handled request-phase and
+          // file-write errors, so a socket reset mid-body (response 'error') left
+          // the promise pending forever and hung the awaiting request. It also had
+          // no timeout or size cap.
+          let settled = false;
+          const finish = (err) => {
+                if (settled) return;
+                settled = true;
+                if (err) {
                      fs.unlink(destination, () => {}); // Cleanup on error.
-                     logger.error(`downloadFile: Error writing file: ${err.message}`);
+                     logger.error(`downloadFile: ${err.message}`);
                      reject(err);
+                } else {
+                     logger.debug(`downloadFile: File downloaded to ${destination}`);
+                     resolve();
+                }
+          };
+
+          const request = client.get(fileUrl, (response) => {
+                if (response.statusCode !== 200) {
+                     response.resume(); // drain so the socket can be reused/closed
+                     return finish(new Error(`Failed to download file. HTTP Status Code: ${response.statusCode}`));
+                }
+                let downloaded = 0;
+                response.on('data', (chunk) => {
+                     downloaded += chunk.length;
+                     if (downloaded > DOWNLOAD_MAX_BYTES) {
+                          finish(new Error('Downloaded file exceeds size limit'));
+                          request.destroy();
+                     }
                 });
-          }).on('error', (err) => {
-                logger.error(`downloadFile: Request error: ${err.message}`);
-                reject(err);
+                response.on('error', (err) => finish(err));
+                const file = fs.createWriteStream(destination);
+                file.on('finish', () => file.close(() => finish()));
+                file.on('error', (err) => finish(err));
+                response.pipe(file);
+          });
+          request.on('error', (err) => finish(err));
+          request.setTimeout(DOWNLOAD_TIMEOUT_MS, () => {
+                request.destroy(new Error('Download timed out'));
           });
      });
 }
@@ -244,70 +265,6 @@ async function convertPngToDdsBase64(imageUrl) {
 }
 
 /*
-    Endpoint: POST /Generate
-*/
-router.post('/Generate', requireServerAuth, async (req, res) => {
-     const imageUrl = req.body.ImageURL;
-     logger.info(`/Generate: Received request for ${imageUrl}`);
-     if (!imageUrl) {
-          logger.warn(`/Generate: Missing ImageURL`);
-          return res.status(400).json({ error: "ImageURL is required" });
-     }
-     try {
-          // Create a new image record with pending status.
-          const newImage = new SaveImage({ imageUrl, base64: null, status: "pending" });
-          await newImage.save();
-          logger.debug(`/Generate: New image record created with id ${newImage._id}`);
-
-          // Return the ImageId immediately.
-          res.json({ ImageId: newImage._id });
-
-          // Start the conversion asynchronously.
-          convertPngToDdsBase64(imageUrl)
-                .then(async (base64DDS) => {
-                     newImage.base64 = base64DDS;
-                     newImage.status = "ready";
-                     await newImage.save();
-                     logger.info(`/Generate: Image ${newImage._id} conversion completed successfully`);
-                })
-                .catch(async (err) => {
-                     newImage.status = "error";
-                     newImage.error = err.message;
-                     await newImage.save();
-                     logger.error(`/Generate: Image ${newImage._id} conversion failed: ${err.message}`);
-                });
-     } catch (err) {
-          logger.error(`/Generate: Error: ${err.message}`,{err});
-          return res.status(500).json({ error: err.message });
-     }
-});
-
-/*
-    Endpoint: POST /Download/:imageId
-*/
-router.post('/Download/:imageId', requireServerAuth, async (req, res) => {
-     const imageId = req.params.imageId;
-     logger.info(`Image download request`, { imageId });
-     try {
-          const imageRecord = await SaveImage.findById(imageId);
-          if (!imageRecord) {
-                logger.warn(`/Download/${imageId}: Image not found`);
-                return res.status(404).json({ error: "Image not found" });
-          }
-          if (!imageRecord.base64) {
-                logger.debug(`/Download/${imageId}: Image still processing - status: ${imageRecord.status}`);
-                return res.status(200).send("Image is still processing: " + imageRecord.status);
-          }
-          logger.debug(`/Download/${imageId}: Returning Base64 data`);
-          res.set('Content-Type', 'text/plain');
-          return res.send(imageRecord.base64);
-     } catch (err) {
-          logger.error(`/Download/${imageId}: Error: ${err.message}`);
-          return res.status(500).json({ error: err.message });
-     }
-});
-
-/*
     Endpoint: POST /Download
 */
 router.post('/Download', requireServerAuth, async (req, res) => {
@@ -333,7 +290,12 @@ router.post('/Download', requireServerAuth, async (req, res) => {
 */
 router.post('/Discord/:GUID', requirePlayerOrServerAuth, async (req, res) => {
      if (req.params.GUID === "own") {
+          // "own" resolves to the player token's GUID (set by the middleware).
+          // Server-auth requests have no player identity, so "own" is invalid there.
           req.params.GUID = req.GUID;
+     }
+     if (!req.params.GUID || req.params.GUID === "own") {
+          return res.status(400).send("BadRequest");
      }
      const GUID = NormalizeToGUID(req.params.GUID);
      logger.info(`Discord avatar request`, { GUID });

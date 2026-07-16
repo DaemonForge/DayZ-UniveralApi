@@ -1,6 +1,7 @@
 const client = require("./bot.js");
 const { User, GuildMember, Guild } = require("discord.js");
-const { ReMapMessage } = require("./dsUtils");
+const { ReMapMessage, GetDiscordObj } = require("./dsUtils");
+const { CheckServerAuth, CheckAuth, AuthPlayerGuid, CheckPlayerAuth } = require("../auth/utils");
 const { createLogger } = require("../utils");
 const logger = createLogger(global.logger, "discord");
 
@@ -107,9 +108,8 @@ async function SendMessageChannel(req, res) {
         isClientAuth = await CheckAuth(auth);
         if (isClientAuth) {
             GUID = AuthPlayerGuid(auth);
-            isClientAuth = CheckPlayerAuth(GUID, auth);
-            did = await GetDiscordObj(GUID);
-            did = did.id;
+            isClientAuth = await CheckPlayerAuth(GUID, auth);
+            did = (await GetDiscordObj(GUID))?.id || "";
         }
     }
     if (isServerAuth || isClientAuth) {
@@ -166,8 +166,8 @@ async function GetMessagesChannel(req, res) {
         isClientAuth = await CheckAuth(auth);
         if (isClientAuth) {
             GUID = AuthPlayerGuid(auth);
-            isClientAuth = CheckPlayerAuth(GUID, auth);
-            did = (await GetDiscordObj(GUID)).id;
+            isClientAuth = await CheckPlayerAuth(GUID, auth);
+            did = (await GetDiscordObj(GUID))?.id || "";
         }
     }
     if (isServerAuth || isClientAuth) {

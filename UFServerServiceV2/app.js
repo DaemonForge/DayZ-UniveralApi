@@ -274,11 +274,26 @@ async function ensureSelfSignedCertificate() {
     }
   );
 
-  // 0o600 so the private key isn't world-readable (no-op on Windows ACLs).
-  writeFileSync(keyPath, pems.private, { mode: 0o600 });
-  writeFileSync(certPath, pems.cert);
-  logger.info('[WebServer] Generated a unique self-signed certificate for this install', { certDir });
-  return { key: pems.private, cert: pems.cert };
+  // Under cluster mode, several workers can reach here concurrently on first
+  // boot. Writing key and cert as two independent files let their writes
+  // interleave and persist a MISMATCHED key/cert pair, which then failed the
+  // HTTPS listener on the NEXT boot. Guard with an exclusive create ('wx'): only
+  // the first worker writes the pair; the others wait for the cert to land and
+  // read the winner's matching pair. 0o600 keeps the key non-world-readable
+  // (no-op on Windows ACLs).
+  try {
+    writeFileSync(keyPath, pems.private, { mode: 0o600, flag: 'wx' });
+    writeFileSync(certPath, pems.cert);
+    logger.info('[WebServer] Generated a unique self-signed certificate for this install', { certDir });
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    // Another worker won the race and is writing the matching pair; wait briefly
+    // for the cert file to appear, then fall through to read both from disk.
+    for (let i = 0; i < 100 && !existsSync(certPath); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
 }
 
 /**
@@ -594,8 +609,14 @@ function Start(isElectron = false) {
     startWebServer().catch(err => {
       logger.error('[WebServer] Failed to start web server', { error: err.message, stack: err.stack });
     });
-    
-    if (totalCPUs <= 1) {
+
+    // Run the one-time setup here when this is the ONLY process doing it: a
+    // single-CPU headless install, OR Electron (which is always single-process,
+    // regardless of core count). Without the isElectron clause, a multi-core
+    // Electron install - the primary Windows deployment - skipped index/KB/
+    // embedding creation entirely because the cluster-master branch never runs
+    // in Electron and totalCPUs > 1 here.
+    if (totalCPUs <= 1 || isElectron) {
       if (global.config?.CheckForNewVersion) {
         CheckRecentVersion();
       }

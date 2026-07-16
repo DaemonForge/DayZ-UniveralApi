@@ -288,23 +288,27 @@ async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sor
     // the same direction so the pointer advance below is unambiguous.
     const query = buildAfterCursorQuery(Mod, Queue, cursor0.time, cursor0.id);
 
-    let cursor = messages.find(query).sort({ createdAt: sortOrder, _id: sortOrder });
+    // Always page in chronological (ascending) order so the read pointer advances
+    // strictly forward and never skips unread messages. The old code sorted by
+    // `sortOrder` and, for LIFO (descending), advanced the pointer to the NEWEST
+    // message of the batch - permanently skipping every unread message older than
+    // the batch whenever the unread count exceeded the limit (silent message loss).
+    // For LIFO we reverse the returned page so the caller still sees newest-first
+    // within each page; delivery stays complete across pages. (Newest-first WITH
+    // skipping is skipToLatest / readLatestMessagesAndUpdatePointer.)
     const effectiveLimit = limit === -1 ? 1000 : Math.min(limit, 1000);
-    cursor = cursor.limit(effectiveLimit);
+    let cursor = messages.find(query).sort({ createdAt: 1, _id: 1 }).limit(effectiveLimit);
     const msgs = await cursor.toArray();
 
     if (msgs.length === 0) {
       return { messages: [], newPointer: null };
     }
 
-    // The batch's newest message in (createdAt, _id) order becomes the new
-    // pointer. FIFO (sortOrder=1, ascending) -> last element; LIFO
-    // (sortOrder=-1, descending) -> first element. Both are the (createdAt,_id)
-    // maximum of the batch.
-    const newest = sortOrder === 1 ? msgs[msgs.length - 1] : msgs[0];
+    // The chronological maximum of the page becomes the new pointer, so the next
+    // read continues right after it with nothing skipped.
+    const newest = msgs[msgs.length - 1];
     const newestMessageTime = newest.createdAt;
 
-    // Update the player's pointer to the newest message's compound cursor.
     await playerStatus.updateOne(
       { Mod, Queue, playerGuid },
       { $set: { lastRead: newestMessageTime, lastReadId: newest._id } },
@@ -313,7 +317,8 @@ async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sor
 
     logger.debug(`readMessagesAndUpdatePointer: Read ${msgs.length} messages and updated pointer to ${newestMessageTime} for ${playerGuid}`);
 
-    return { messages: msgs, newPointer: newestMessageTime };
+    const ordered = sortOrder === -1 ? msgs.slice().reverse() : msgs;
+    return { messages: ordered, newPointer: newestMessageTime };
   } catch (error) {
     logger.error(`readMessagesAndUpdatePointer: Error for Mod: ${Mod} Queue: ${Queue} player: ${playerGuid}: ${error.message}`, { error });
     throw error;

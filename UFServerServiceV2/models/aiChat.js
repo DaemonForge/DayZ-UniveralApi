@@ -1,6 +1,7 @@
 const { ObjectId } = require('mongodb');
 const { createLogger } = require('../utils');
 const { getDb } = require('./db');
+const { getDefaultModel } = require('../aiClient');
 const logger = createLogger(global.logger, 'db.aiChat');
 
 /**
@@ -29,9 +30,9 @@ async function createChat(SystemMessage, ResponseFormat, JsonSchema, Model, MaxH
   const { client, chats } = await getCollections();
   try {
     logger.debug("Creating new chat session", { 
-      SystemMessageLen: SystemMessage?.length, 
-      ResponseFormat, 
-      Model: Model || 'gpt-4o-mini',
+      SystemMessageLen: SystemMessage?.length,
+      ResponseFormat,
+      Model: Model || getDefaultModel(),
       MaxHistory: MaxHistory || 20,
       KBId: KBId || 'none'
     });
@@ -61,7 +62,12 @@ The knowledge base search will return relevant documents that you should use to 
       OriginalSystemMessage: SystemMessage, // Store original for reference
       ResponseFormat,
       JsonSchema: JsonSchema || {},
-      Model: Model || 'gpt-4o-mini',
+      // Resolve the operator's configured DefaultModel (via getDefaultModel) when
+      // the caller didn't specify one, instead of hardcoding 'gpt-4o-mini' - that
+      // hardcode broke every default-model chat on OpenAI-compatible providers
+      // (Ollama/vLLM), which don't serve a model named gpt-4o-mini. Kept as a
+      // resolved string (not null) because the send path calls Model.startsWith().
+      Model: Model || getDefaultModel(),
       MaxHistory: MaxHistory || 20,
       KBId: KBId || null,
       AllowedPlayers: AllowedPlayers || [],

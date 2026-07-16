@@ -67,7 +67,11 @@ const upload = multer({
 // Initialize OpenAI client
 let openai = null;
 function getOpenAI() {
-    if (!openai && global.config.OpenAIApi?.ApiKey) {
+    // Create the client when EITHER an ApiKey or a BaseURL is configured.
+    // createClient() supports keyless compat providers (Ollama/vLLM) via a
+    // placeholder key, so gating on ApiKey alone left embeddings/search dead on
+    // those setups even though chat on the same config worked.
+    if (!openai && (global.config.OpenAIApi?.ApiKey || global.config.OpenAIApi?.BaseURL)) {
         openai = createClient();
     }
     return openai;

@@ -1,34 +1,24 @@
 
-const { MongoClient } = require("mongodb");
 const {getPlayerModData,playerExists} = require('../models/player');
+const { getDb } = require('../models/db');
 const {createHash} = require('crypto');
-const {createLogger} = require('../utils');
+const {createLogger, getClientIp} = require('../utils');
 const logger = createLogger(global.logger, 'discord');
 
 
 async function GetGUIDFromDiscordId(dsid){
-    const mongo = new MongoClient(global.config.DBServer);
-    let guid = "";
     try{
-        await mongo.connect();
-        // Connect the client to the server
-        const db = mongo.db(global.config.DB);
+        const db = await getDb();
         let collection = db.collection("Players");
-        let query = { "Discord.id": dsid };
-        let results = collection.find(query);
-        if ((await collection.countDocuments(query)) == 0){
+        let data = await collection.findOne({ "Discord.id": dsid }, { projection: { GUID: 1 } });
+        if (!data){
             logger.warn("Can't find Player with Discord ID " + dsid);
-        } else {
-            let dataarr = await results.toArray(); 
-            let data = dataarr[0]; 
-            guid = data.GUID || "";
+            return "";
         }
+        return data.GUID || "";
     }catch(err){
         logger.warn(`Error Fetching Player Obj`, { error: err });
-    }finally{
-        // Ensures that the client will close when you finish/error
-        mongo.close();
-        return guid;
+        return "";
     }
 }
 
@@ -47,7 +37,10 @@ async function GetDiscordObj(guid){
 }
 
 function GetClientID(req){
-    let ip = req.headers['CF-Connecting-IP'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || req.ip;
+    // Use the shared IP helper: it reads Cloudflare/XFF headers only when
+    // TrustProxyHeaders is set. The old 'CF-Connecting-IP' literal never matched
+    // (Node lowercases header names) and trusted X-Forwarded-For unconditionally.
+    let ip = getClientIp(req) || '';
     let  hash = createHash('sha256');
     let theHash = hash.update(ip).digest('base64');
     return theHash.substring(0,32); //Cutting the last few digets to save a bit of data and make sure people don't mistake it for the GUIDS

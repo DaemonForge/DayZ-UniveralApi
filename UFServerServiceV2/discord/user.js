@@ -373,10 +373,10 @@ async function SetNicknameUser(req, res){
 async function CheckId(req, res){
     let guid = NormalizeToGUID(req.params.GUID);
         try{
-            let dsInfo = await GetDiscordObj(GUID);
+            let dsInfo = await GetDiscordObj(guid);
             let datetime = new Date();
             let ClientId = GetClientID(req);
-            let logobj = { Log: "DiscordStatusCheck", TimeStamp: datetime, GUID: guid, SteamId: id, ClientId: ClientId, Status: "Error" }
+            let logobj = { Log: "DiscordStatusCheck", TimeStamp: datetime, GUID: guid, SteamId: dsInfo?.steamId || null, ClientId: ClientId, Status: "Error" }
             if (dsInfo !== undefined && dsInfo.id !== "0"){
                     logobj.Status = "Success";
                     logobj.Discord = dsInfo.id;
@@ -450,8 +450,6 @@ async function CheckIdHasRole(req, res) {
     } catch (err) {
         logger.warn("Error checking for ID " + guid, { error: err });
         res.status(400).json({ Status: "Error", Error: err });
-    } finally {
-        await mongo.close();
     }
 }
 

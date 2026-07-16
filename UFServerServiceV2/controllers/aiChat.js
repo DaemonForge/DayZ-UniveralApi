@@ -517,6 +517,10 @@ const router = express.Router();
 
 const { requirePlayerOrServerAuth, requireServerAuth } = require('../auth/utils');
 
+// Guard so the periodic status check is scheduled exactly once. Previously the
+// setInterval lived inside testOpenAI, so every 10-minute tick registered ANOTHER
+// interval - doubling the timer/API-call count each cycle until the process died.
+let periodicCheckStarted = false;
 async function testOpenAI() {
     if (global.config.OpenAIApi?.ApiKey === undefined || global.config.OpenAIApi.ApiKey === ""){
         if (global.OPENAISTATUS !== "Offline"){
@@ -550,7 +554,8 @@ async function testOpenAI() {
             logger.warn("Error: OpenAI API Key is invalid or not configured, AI Chat will not work", {error: err.message});
             global.OPENAISTATUS = "Error";
         }
-        if (global.config.OpenAIApi?.SkipCheck === false){
+        if (global.config.OpenAIApi?.SkipCheck === false && !periodicCheckStarted){
+            periodicCheckStarted = true;
             setInterval(testOpenAI, 600000);
             logger.debug("Initialized periodic OpenAI status check");
         }

@@ -66,9 +66,12 @@ const requirePlayerOrServerAuth = async (req, res, next) => {
         return next();
     }
 
-    // Get GUID from params or extract from auth token if not present
+    // Get GUID from params or extract from auth token if not present.
+    // The literal "own" means "the player identified by this token", so it must
+    // be resolved from the token rather than treated as a GUID (otherwise a
+    // player asking for "own" is compared against the string "own" and 401s).
     let GUID = req.params.GUID;
-    if (!GUID) {
+    if (!GUID || GUID === "own") {
         GUID = AuthPlayerGuid(auth);
         if (!GUID) {
             logger.warn('No GUID available for authentication', { mod: req.params.mod });

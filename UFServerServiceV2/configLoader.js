@@ -214,19 +214,54 @@ function updateConfig(updates) {
   }
 }
 
-// Load or create config
+// Load or create config.
+//
+// IMPORTANT: an existing config.json must NEVER be silently overwritten with
+// defaults just because a read/parse failed. The old code treated ANY error
+// (a hand-edit JSON typo, a transient Windows file lock) as "first install" and
+// regenerated defaults - destroying every ServerAuth key, the Discord bot token,
+// the OpenAI key, etc. We only regenerate when the file genuinely does not exist
+// (or is unparseable, in which case we back it up first).
 let config;
-try {
-  ensureDirectory();
-  const rawConfig = JSON.parse(readFileSync(ConfigFilePath));
-  config = normalizeConfig(rawConfig, { ensureAuthToken: true });
-  const rawString = JSON.stringify(rawConfig, undefined, 4);
-  const normalizedString = JSON.stringify(config, undefined, 4);
-  if (rawString !== normalizedString) {
-    writeConfigFile(config);
+ensureDirectory();
+
+if (existsSync(ConfigFilePath)) {
+  let rawBytes;
+  try {
+    rawBytes = readFileSync(ConfigFilePath);
+  } catch (err) {
+    // The file exists but can't be read (lock/permission). Do NOT regenerate -
+    // that risks clobbering a good file. Fail so a restart can retry intact.
+    throw new Error(`Unable to read existing config "${ConfigPath}": ${err.message}. Not overwriting it - fix file access and restart.`);
   }
-} catch (err) {
-  // Set up default config with generated auth token
+
+  let rawConfig;
+  try {
+    rawConfig = JSON.parse(rawBytes);
+  } catch (err) {
+    // Readable but not valid JSON (typo/truncation). Preserve the original as a
+    // backup so it stays recoverable, then fall through to regenerate defaults.
+    try {
+      const backupPath = `${ConfigFilePath}.corrupt-${Date.now()}`;
+      writeFileSync(backupPath, rawBytes);
+      logger.error(`Could not parse "${ConfigPath}" (${err.message}). Backed it up to "${backupPath}" and regenerating defaults - restore your settings from the backup.`);
+    } catch (backupErr) {
+      logger.error(`Could not parse "${ConfigPath}" (${err.message}); backup also failed (${backupErr.message}). Regenerating defaults.`);
+    }
+  }
+
+  if (rawConfig !== undefined) {
+    config = normalizeConfig(rawConfig, { ensureAuthToken: true });
+    const rawString = JSON.stringify(rawConfig, undefined, 4);
+    const normalizedString = JSON.stringify(config, undefined, 4);
+    if (rawString !== normalizedString) {
+      writeConfigFile(config);
+    }
+  }
+}
+
+if (!config) {
+  // Genuine first install (no file), or an unparseable file we backed up above.
   const mergedDefaults = normalizeConfig(Defaultconfig, { ensureAuthToken: true });
   // Ensure at least one auth label exists
   if (mergedDefaults.ServerAuthLabels.length === 0) {
@@ -234,7 +269,7 @@ try {
   }
   config = mergedDefaults;
   writeConfigFile(config);
-  
+
   logger.info(`Installing for the first time the default config "${ConfigPath}" was created with the following values`);
   ['DBServer', 'DB', 'ServerAuth', 'AllowClientWrite', 'Port'].forEach(key => {
     logger.info(`   ${key}: ${config[key]}`);
@@ -296,3 +331,8 @@ if (config.LetsEncypt.Enabled === true) {
 }
 
 module.exports = config;
+// Expose the normalizer so callers that mutate config at runtime (e.g. the
+// Electron save-config IPC handler) can re-apply the same invariants this module
+// enforces at load. Attached as a function property, so it is skipped by
+// JSON.stringify and never written into config.json.
+module.exports.normalizeConfig = normalizeConfig;

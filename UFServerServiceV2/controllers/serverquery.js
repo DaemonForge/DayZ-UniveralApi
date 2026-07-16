@@ -35,6 +35,30 @@ router.use(GenerateLimiter(global.config.RequestLimitServerQuery || 200, 5));
  */
 router.post('/Status/:ip/:port', requirePlayerOrServerAuth, GetServerStatus);
 
+/**
+ * Returns true for hosts that a non-server (player) caller must not be allowed
+ * to probe: loopback, RFC-1918 private ranges, link-local (incl. cloud metadata
+ * 169.254.169.254), CGNAT and reserved/multicast. This blocks using the query
+ * endpoint as an internal-network scanner. Hostnames that resolve to private IPs
+ * are a residual (DNS rebinding); server-auth callers are exempt entirely.
+ */
+function isBlockedHost(host) {
+    if (typeof host !== 'string' || host === '') return true;
+    const h = host.toLowerCase();
+    if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || h === '::') return true;
+    const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (m) {
+        const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
+        if (a === 0 || a === 127 || a >= 224) return true;          // this-network, loopback, reserved/multicast
+        if (a === 10) return true;                                   // 10.0.0.0/8
+        if (a === 172 && b >= 16 && b <= 31) return true;            // 172.16.0.0/12
+        if (a === 192 && b === 168) return true;                     // 192.168.0.0/16
+        if (a === 169 && b === 254) return true;                     // link-local / metadata
+        if (a === 100 && b >= 64 && b <= 127) return true;           // CGNAT 100.64.0.0/10
+    }
+    return false;
+}
+
 async function QueryServer(ip, port) {
     try {
         logger.debug(`Querying ${ip}:${port}...`);
@@ -89,6 +113,16 @@ async function QueryServer(ip, port) {
 
 async function GetServerStatus(req, res) {
     const { ip, port } = req.params;
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return res.status(400).json({ Status: "Error", Error: "Invalid port" });
+    }
+    // Untrusted (player-auth) callers may not probe internal/reserved hosts.
+    // Server auth is a trusted operator and may query any address (e.g. LAN).
+    if (!req.isServer && isBlockedHost(ip)) {
+        logger.warn(`Blocked server query to internal/reserved host from non-server auth`, { ip, port: portNum });
+        return res.status(403).json({ Status: "Error", Error: "Host not allowed" });
+    }
     let response;
     let isSent = false;
     try {

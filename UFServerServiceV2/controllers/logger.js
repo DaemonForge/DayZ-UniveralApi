@@ -1,7 +1,7 @@
 const { Router } = require('express');
-const { MongoClient } = require("mongodb");
+const { getDb } = require('../models/db');
 const { CheckAuth, CheckServerAuth } = require("../auth/utils.js");
-const { isArray, GenerateLimiter, createLogger} = require('../utils');
+const { isArray, GenerateLimiter, createLogger, getClientIp } = require('../utils');
 const { createHash } = require('crypto');
 
 // Remove the old logger import
@@ -22,14 +22,12 @@ router.post('/Many/:id', (req, res)=>{
 
 
 async function runLoggerOne(req, res, id, auth) {
-    const client = new MongoClient(global.config.DBServer);
     let RawData = req.body;
     let hasServerAuth = CheckServerAuth(auth);
     let hasClientAuth = await CheckAuth(auth, true);
-    if ( hasClientAuth || hasServerAuth ){  
+    if ( hasClientAuth || hasServerAuth ){
         try{
-            await client.connect(); 
-            const db = client.db(global.config.DB);
+            const db = await getDb();
             let collection = db.collection("Logs");
             let datetime = new Date();
             let ClientId = GetClientID(req);
@@ -41,7 +39,7 @@ async function runLoggerOne(req, res, id, auth) {
             } else if (hasClientAuth){
                 RawData.ClientType = "Client";
             }
-            
+
             const result = await collection.insertOne(RawData);
             if (result.insertedId != undefined ){
                 res.json({Status: "Success", Error: ""});
@@ -54,22 +52,20 @@ async function runLoggerOne(req, res, id, auth) {
         }catch(err){
             logger.error('Error in runLoggerOne', { error: err.message, stack: err.stack });
             res.status(500);
-            res.json({Status: "error", Error: err});
-        }finally{
-            client.close();
+            res.json({Status: "Error", Error: err.message});
         }
+    } else {
+        res.status(401).json({ Status: "NoAuth", Error: "Unauthorized" });
     }
 }
 
 async function runLoggerMany(req, res, id, auth) {
-    const client = new MongoClient(global.config.DBServer);
     let RawData = req.body;
     let hasServerAuth = CheckServerAuth(auth);
     let hasClientAuth = await CheckAuth(auth, true);
-    if (hasClientAuth || hasServerAuth){  
+    if (hasClientAuth || hasServerAuth){
         try{
-            await client.connect(); 
-            const db = client.db(global.config.DB);
+            const db = await getDb();
             let collection = db.collection("Logs");
             let datetime = new Date();
             let ClientId = GetClientID(req);
@@ -98,18 +94,21 @@ async function runLoggerMany(req, res, id, auth) {
         }catch(err){
             logger.error('Error in runLoggerMany', { error: err.message, stack: err.stack });
             res.status(500);
-            res.json({Status: "Error", Error: err});
-        }finally{
-            client.close();
+            res.json({Status: "Error", Error: err.message});
         }
+    } else {
+        res.status(401).json({ Status: "NoAuth", Error: "Unauthorized" });
     }
 }
 
 function GetClientID(req){
-    let ip = req.headers['CF-Connecting-IP'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || req.ip;
+    // getClientIp() reads Cloudflare/XFF headers only when TrustProxyHeaders is
+    // set (Node lowercases header names, so the old 'CF-Connecting-IP' literal
+    // never matched and forwarded headers were trusted unconditionally).
+    let ip = getClientIp(req) || '';
     let  hash = createHash('sha256');
     let theHash = hash.update(ip).digest('base64');
-    return theHash.substring(0, 32); 
+    return theHash.substring(0, 32);
 }
 
 

@@ -480,8 +480,14 @@ async function updateDocumentCount(kbId) {
 async function updateDocumentEmbeddings(kbId, documentId, embeddings) {
     const { client, collection } = await getKBCollection(kbId);
     try {
-        const docs = await collection.find({ documentId }).sort({ chunkIndex: 1 }).toArray();
-        
+        // The callers (upload + ensureAllEmbeddings repair) generate embeddings for
+        // the chunks MISSING them, in chunkIndex order. Selecting all chunks here and
+        // assigning positionally misaligned a partially-embedded document: embeddings
+        // for the null chunks got written onto whichever chunks happened to line up,
+        // corrupting a good chunk's vector. Scope to the null-embedding chunks so the
+        // positional mapping matches what was generated.
+        const docs = await collection.find({ documentId, embedding: null }).sort({ chunkIndex: 1 }).toArray();
+
         for (let i = 0; i < docs.length && i < embeddings.length; i++) {
             await collection.updateOne(
                 { _id: docs[i]._id },
@@ -585,23 +591,34 @@ async function updateDocument(kbId, documentId, name = null, content = null, con
     const { client, collection } = await getKBCollection(kbId);
     try {
         if (content !== null) {
-            // Content changed - need to delete old chunks and re-add
+            // Content changed - delete old chunks and re-add. Preserve the existing
+            // metadata for any field the caller didn't provide, so a content-only
+            // update doesn't reset name to 'Untitled' and wipe contextHint/fileType/
+            // createdAt (the old code ignored the original document entirely).
+            const existing = await collection.find({ documentId }).sort({ chunkIndex: 1 }).limit(1).toArray();
+            const prev = existing[0] || {};
+            const resolvedName = name !== null ? name : (prev.name || 'Untitled');
+            const resolvedHint = contextHint !== null ? contextHint : (prev.contextHint || '');
+            const resolvedFileType = prev.fileType || 'txt';
+            const resolvedCreatedAt = prev.createdAt || new Date();
+
+            // NOTE: delete+insert is not atomic on a standalone MongoDB (no
+            // multi-doc transaction); a crash between the two loses the document.
             await collection.deleteMany({ documentId });
-            
-            // Get original document info
+
             const chunks = splitTextIntoChunks(content);
-            
+
             const documents = chunks.map((chunk, index) => ({
                 documentId,
                 chunkIndex: index,
                 totalChunks: chunks.length,
-                name: name || 'Untitled',
+                name: resolvedName,
                 content: chunk,
-                contextHint: contextHint || '',
-                fileType: 'txt',
+                contextHint: resolvedHint,
+                fileType: resolvedFileType,
                 charCount: chunk.length,
                 embedding: null, // Will need to regenerate embeddings
-                createdAt: new Date(),
+                createdAt: resolvedCreatedAt,
                 updatedAt: new Date()
             }));
 

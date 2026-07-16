@@ -218,6 +218,25 @@ function versionCompare(v1, v2, options) {
  * Creates database indexes for improved query performance
  * @returns {Promise<boolean>} - True if indexes were created successfully
  */
+// Creates a unique index, degrading gracefully to a non-unique one when the
+// collection already contains duplicates or a conflicting index of the same
+// keys (from before uniqueness was enforced). This lets fresh installs get true
+// uniqueness (which, with the upsert-based writes, prevents duplicate player /
+// object documents under concurrent cluster writes) without breaking index
+// creation on legacy databases.
+async function ensureUniqueIndex(collection, keys, label) {
+  try {
+    await collection.createIndex(keys, { unique: true });
+  } catch (e) {
+    global.logger.warn(`Could not create UNIQUE index on ${label}; falling back to a non-unique index. To enforce uniqueness, de-duplicate the collection (and drop the existing index), then restart.`, { error: e.message });
+    try {
+      await collection.createIndex(keys);
+    } catch (e2) {
+      global.logger.debug(`Non-unique index on ${label} already present or unavailable`, { error: e2.message });
+    }
+  }
+}
+
 async function InstallIndexes() {
   const client = new MongoClient(global.config.DBServer);
   let returnvalue = false;
@@ -225,10 +244,10 @@ async function InstallIndexes() {
     await client.connect();
     const db = client.db(global.config.DB);
     let pcollection = db.collection("Players");
-    const resultGUID = await pcollection.createIndex({ GUID: 1 });
+    await ensureUniqueIndex(pcollection, { GUID: 1 }, "Players.GUID");
     const resultAUTH = await pcollection.createIndex({ GUID: 1, AUTH: 1 });
     let ocollection = db.collection("Objects");
-    const oresult = await ocollection.createIndex({ ObjectId: 1, Mod: 1 });
+    await ensureUniqueIndex(ocollection, { ObjectId: 1, Mod: 1 }, "Objects.{ObjectId,Mod}");
     let gcollection = db.collection("Globals");
     const gresult = await gcollection.createIndex({ Mod: 1 });
     
@@ -274,7 +293,7 @@ async function CheckIndexes() {
     if ((await InstallIndexes())) {
       global.config.CreateIndexes = false;
       try {
-        writeFileSync(global.SAVEPATH + ConfigPath, JSON.stringify(global.config, undefined, 4));
+        writeFileSync(path.join(global.SAVEPATH, ConfigPath), JSON.stringify(global.config, undefined, 4));
       } catch (e) {
         global.logger.warn('Failed to write config file', { error: e });
       }
@@ -315,6 +334,11 @@ async function CheckRecentVersion() {
  * @returns {string} - Normalized GUID
  */
 function NormalizeToGUID(idorguid) {
+  // Guard against non-string input (undefined/null params) so callers that pass
+  // req.params/body values straight in don't throw on .match below.
+  if (typeof idorguid !== 'string') {
+    return idorguid;
+  }
   if (idorguid.match(/[1-9][0-9]{16}/g)) {
     idorguid = createHash('sha256').update(idorguid).digest('base64');
     idorguid = idorguid.replace(/\+/g, '-');
@@ -572,7 +596,7 @@ function GenerateLimiter(limitRate, seconds) {
     keyGenerator: (req) => getClientIp(req),
     handler: (request, response, next, options) => {
       if (request.rateLimit.used === request.rateLimit.limit + 1) {
-        logger.warn('RateLimit reached - possible DDoS attack or need to increase request limit', { ip: getClientIp(request) });
+        global.logger.warn('RateLimit reached - possible DDoS attack or need to increase request limit', { ip: getClientIp(request) });
       }
       response.status(options.statusCode).send(options.message);
     },

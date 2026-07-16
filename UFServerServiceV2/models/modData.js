@@ -251,11 +251,18 @@ async function deleteModData(modName) {
       throw new Error('Mod name is required and must be a string');
     }
 
-    // System/backend collections to protect from deletion
-    const SYSTEM_MODS = new Set(['AUTH', 'auth', 'Auth', 'System', 'system', 'SYSTEM', 'UniversalApiStatus', 'universalapistatus']);
-    
+    // System/backend fields to protect from deletion. GUID/LastUpdate/_id are the
+    // player-document identity fields scanInstalledMods() also treats as system:
+    // without them here, deleteModData('GUID') would $unset GUID from EVERY player
+    // via updateMany({}, ...), destroying all player lookups.
+    const SYSTEM_MODS = new Set([
+      'AUTH', 'auth', 'Auth', 'System', 'system', 'SYSTEM',
+      'UniversalApiStatus', 'universalapistatus',
+      'GUID', 'guid', 'LastUpdate', 'lastupdate', '_id'
+    ]);
+
     if (SYSTEM_MODS.has(modName)) {
-      throw new Error('Cannot delete system/backend data. AUTH and System collections are protected.');
+      throw new Error('Cannot delete system/backend data. AUTH, System, and player identity fields (GUID/LastUpdate) are protected.');
     }
 
     const db = await getDb();

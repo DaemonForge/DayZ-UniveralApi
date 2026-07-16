@@ -54,7 +54,12 @@ async function RenderLogin(req, res){
     let GUID = NormalizeToGUID(id);
     let userObj = await GetDiscordObj(GUID);
     let ip = req.headers['cf-connecting-ip'] ||  req.headers['x-forwarded-for'] || req.connection.remoteAddress;
-    if (userObj !== undefined && (global.config.Discord?.AllowToReRegister !== true) === false){
+    // Block re-linking when the Steam ID already has a Discord connected and the
+    // operator has not enabled re-registration. The original condition
+    // `(AllowToReRegister !== true) === false` reduces to `AllowToReRegister === true`,
+    // which inverted the intent (it blocked only when re-registration was allowed).
+    const alreadyLinked = userObj != null && userObj.id !== undefined && userObj.id !== "0" && userObj.id !== "";
+    if (alreadyLinked && global.config.Discord?.AllowToReRegister !== true){
         return res.send(render(ErrorTemplate, {TheError: "Trying to connect to a Steam ID that already has a Discord connected.", Type: "AlreadyLinked"}))
     }
 
@@ -138,10 +143,21 @@ async function HandleCallBack(req, res){
     if (SuccessTemplate === undefined) LoadSuccessTemplate();
     const code = req.query.code;
     const state = req.query.state;
-    logger.debug("Parsed parameters", { code, state });
+    // Do NOT log the OAuth `code` - it is a live credential that can be exchanged
+    // for a Discord access token until it is consumed/expires.
+    logger.debug("Parsed parameters", { hasCode: !!code, state });
 
     if (code === undefined || code === null || state === undefined || state === null){
         logger.warn("HandleCallBack - Invalid Response from Discord");
+        res.send(render(ErrorTemplate, {TheError: "Invalid Response from Discord", Type: "Discord"}));
+        return;
+    }
+    // `state` is the Steam ID the caller is linking. It is attacker-controllable
+    // (the OAuth authorize URL can be crafted directly), so validate its shape
+    // and rely on the overwrite protection below to prevent hijacking an
+    // already-linked account.
+    if (!STEAMID64_REGEX.test(state)){
+        logger.warn("HandleCallBack - state is not a valid Steam ID", { state });
         res.send(render(ErrorTemplate, {TheError: "Invalid Response from Discord", Type: "Discord"}));
         return;
     }
@@ -164,7 +180,8 @@ async function HandleCallBack(req, res){
             }),
         });
         const json = await response.json();
-        logger.debug("Received token response", { tokenResponse: json });
+        // Never log access_token/refresh_token - they are live bearer credentials.
+        logger.debug("Received token response", { token_type: json?.token_type, scope: json?.scope, hasAccessToken: !!json?.access_token });
         const discordres = await fetch(`https://discord.com/api/users/@me`, {
             method: 'GET',
             headers: {
@@ -226,6 +243,18 @@ async function HandleCallBack(req, res){
             const count = await collection.countDocuments(query);
             logger.debug("Checking existing discord record", { discordId: discordjson.id, count });
             if (count == 0){
+                // Overwrite protection: if this Steam ID (GUID) is already linked to
+                // a DIFFERENT Discord account, refuse unless the operator enabled
+                // re-registration. Without this, anyone who completes the OAuth flow
+                // with an attacker-chosen `state` (Steam ID) silently overwrites the
+                // victim's Discord link with their own account.
+                const existing = await collection.findOne({ GUID: guid }, { projection: { "Discord.id": 1 } });
+                if (existing && existing.Discord && existing.Discord.id && existing.Discord.id !== discordjson.id
+                    && global.config.Discord?.AllowToReRegister !== true){
+                    logger.warn("Refusing to overwrite an existing Discord link", { GUID: guid, existingDiscordId: existing.Discord.id, attemptedDiscordId: discordjson.id });
+                    res.send(render(ErrorTemplate, {TheError: "This account is already linked to a different Discord. Re-linking is disabled on this server.", Type: "AlreadyLinked"}));
+                    return;
+                }
                 query = { GUID: guid };
                 const options = { upsert: true };
                 const updateDoc = { $set: data, };

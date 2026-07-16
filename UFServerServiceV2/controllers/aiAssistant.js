@@ -5,7 +5,7 @@ const aiAssistantModel = require('../models/aiAssistant');
 const { getSummaryById, updateChatSummaryStatus, createChatSummary } = require('../models/aiChat');
 // Note: the Assistants API is OpenAI-proprietary. With a custom
 // OpenAIApi.BaseURL (compat provider) these endpoints will not work.
-const { createClient } = require('../aiClient');
+const { createClient, createResponse, isCompatMode, getDefaultModel } = require('../aiClient');
 
 const Ajv = require('ajv');
 const { createLogger } = require('../utils');
@@ -275,6 +275,14 @@ async function createThread(req, res) {
   }
 }
 
+// Server auth is unrestricted; a player token may only act on threads it owns.
+// Ownership is the GUID stored at thread creation (server-created threads pass the
+// owning player's GUID). Fail closed when the owner GUID is empty/mismatched so one
+// player can't read or post to another player's assistant conversation.
+function mayAccessThread(req, ownerGuid) {
+  return req.isServer || ownerGuid === req.GUID;
+}
+
 async function getThreadHistory(req, res) {
   try {
     const { ThreadId } = req.params;
@@ -287,6 +295,10 @@ async function getThreadHistory(req, res) {
     if (!thread) {
       logger.warn(`[getThreadHistory] Thread ${ThreadId} not found`);
       return res.status(404).json({ Status: "Empty", Error: "Thread not found" });
+    }
+    if (!mayAccessThread(req, thread.GUID)) {
+      logger.warn(`[getThreadHistory] Player not permitted for thread`, { ThreadId, requester: req.GUID });
+      return res.status(403).json({ Status: "NoPerms", Error: "Not permitted for this thread" });
     }
     logger.info(`[getThreadHistory] Retrieved thread history for ThreadId=${ThreadId}`);
     const { GUID, AssistantId, Mod, messages } = thread;
@@ -312,7 +324,18 @@ async function sendMessageInThread(req, res) {
       logger.warn('[sendMessageInThread] Missing required fields', { ThreadId, Message });
       return res.status(400).json({ Status: "Error", Error: "ThreadId and Message are required" });
     }
-    
+
+    // Ownership: a player token may only post to its own thread (server bypasses).
+    const ownerThread = await aiAssistantModel.getThread(ThreadId);
+    if (!ownerThread) {
+      logger.warn(`[sendMessageInThread] Thread ${ThreadId} not found`);
+      return res.status(404).json({ Status: "Empty", Error: "Thread not found" });
+    }
+    if (!mayAccessThread(req, ownerThread.GUID)) {
+      logger.warn(`[sendMessageInThread] Player not permitted for thread`, { ThreadId, requester: req.GUID });
+      return res.status(403).json({ Status: "NoPerms", Error: "Not permitted for this thread" });
+    }
+
     // 1. Save the user message.
     await aiAssistantModel.addMessageToThread(ThreadId, "user", Message, "Success");
     logger.debug('[sendMessageInThread] User message stored.');
@@ -436,6 +459,14 @@ async function checkMessageStatus(req, res) {
     if (!result || !result.message) {
       logger.info('[checkMessageStatus] Message not found', { MessageId });
       return res.status(200).json({ Status: "Empty", Message: "" });
+    }
+    // Ownership: a player token may only read messages from its own thread.
+    if (!req.isServer) {
+      const ownerThread = await aiAssistantModel.getThread(result.ThreadId);
+      if (!ownerThread || !mayAccessThread(req, ownerThread.GUID)) {
+        logger.warn('[checkMessageStatus] Player not permitted for message thread', { MessageId, requester: req.GUID });
+        return res.status(403).json({ Status: "NoPerms", Error: "Not permitted for this message" });
+      }
     }
     const { message } = result;
     let responsePayload = {
@@ -627,8 +658,12 @@ async function runSummarizeChat(req, res) {
           conversationText += `${msg.role}: ${msg.content}\n`;
         });
         logger.debug(`[runSummarizeChat] Built conversation text: ${conversationText.substring(0,100)}...`);
-        const summaryResponse = await openai.responses.create({
-          model: 'o3-mini',
+        // Route through createResponse so the summary also works against
+        // OpenAI-compatible providers (which don't implement the Responses API);
+        // it drops the non-portable `reasoning` field in compat mode. Use the
+        // configured DefaultModel there instead of the OpenAI-only 'o3-mini'.
+        const summaryResponse = await createResponse(openai, {
+          model: isCompatMode() ? getDefaultModel() : 'o3-mini',
           reasoning: { effort: "medium" },
           instructions: 'You are tasked with summarizing a conversation between an NPC (an AI in DayZ Standalone) and a player to create a concise, historically accurate record for internal memory management. This summary will replace storing the full conversation, so it must capture essential details while preserving the unique tone and immersion of the interaction. Follow these guidelines: ...',
           input: `Summarize the following conversation:\n\n"${conversationText}"`

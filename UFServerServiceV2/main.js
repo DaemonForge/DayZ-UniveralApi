@@ -249,7 +249,10 @@ function checkAndInstallMongoDB() {
                 }
               });
             } else if (result.response === 1) {
-              exec('winget install -e --id MongoDB.Server;winget install -e --id MongoDB.Compass.Community', (err, out, errOut) => {
+              // cmd.exe (which exec uses on Windows) does not treat ';' as a
+              // command separator - it was passed as a literal part of the --id,
+              // so winget found no package and installed nothing. '&' chains both.
+              exec('winget install -e --id MongoDB.Server & winget install -e --id MongoDB.Compass.Community', (err, out, errOut) => {
                 if (err) {
                   console.error('Error installing MongoDB:', err);
                 } else {
@@ -267,7 +270,10 @@ function checkAndInstallMongoDB() {
 }
 
 app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-  if (url === `https://localhost:${global.config.Port}/Status?noLog=1` || url === `https://localhost/Status?noLog=1`) {
+  // Optional chaining: a certificate-error can fire before global.config is
+  // populated (app.js is required inside app.on('ready')); global.config.Port
+  // would then throw and the local health-check cert bypass would be denied.
+  if (url === `https://localhost:${global.config?.Port}/Status?noLog=1` || url === `https://localhost/Status?noLog=1`) {
     event.preventDefault();
     callback(true);
   } else {
@@ -413,6 +419,7 @@ function setInitialTrayMenu() {
           settingsWindow.removeAllListeners('close');
           settingsWindow.close();
         }
+        stopTunnelBeforeExit();
         app.relaunch();
         app.exit();
       }
@@ -601,6 +608,7 @@ function updateTrayMenu() {
             settingsWindow.removeAllListeners('close');
             settingsWindow.close();
           }
+          stopTunnelBeforeExit();
           app.relaunch();
           app.exit();
         }
@@ -920,8 +928,15 @@ ipcMain.handle('save-config', (event, newConfig) => {
     if (!existsSync(configDir)) {
       mkdirSync(configDir, { recursive: true });
     }
-    writeFileSync(configPath, JSON.stringify(newConfig, null, 2));
-    global.config = newConfig;
+    // Normalize before persisting/applying so invariants the running process
+    // relies on hold immediately (not just after a restart): ServerAuthLabels
+    // parallel to ServerAuth (findLabelByAuthKey depends on this), numeric
+    // ports/limits, and nested Discord/OpenAIApi/LetsEncypt defaults present.
+    // ensureAuthToken defaults to false, so an existing ServerAuth is untouched.
+    const { normalizeConfig } = require('./configLoader');
+    const normalized = (typeof normalizeConfig === 'function') ? normalizeConfig(newConfig) : newConfig;
+    writeFileSync(configPath, JSON.stringify(normalized, null, 2));
+    global.config = normalized;
     return { success: true };
   } catch (err) {
     console.error("Error saving config:", err);
@@ -1000,6 +1015,7 @@ ipcMain.on('restart-app', () => {
     kbWindow.removeAllListeners('close');
     kbWindow.close();
   }
+  stopTunnelBeforeExit();
   app.relaunch();
   app.exit();
 });
@@ -1707,6 +1723,23 @@ ipcMain.handle('indexOptimizer:createIndex', async (event, indexRequest) => {
 app.on('window-all-closed', (e) => {
   e.preventDefault();
 });
+
+// Stop the cloudflared tunnel (and its update checks) before a FORCED exit.
+// app.exit() does not emit 'will-quit', so the cleanup handler below is skipped;
+// the spawned cloudflared child is not killed automatically when the parent
+// exits, so without this it is orphaned and the relaunched app spawns a second
+// one (leaking one cloudflared per restart). The kill signal is dispatched
+// synchronously here, before app.exit().
+function stopTunnelBeforeExit() {
+  try {
+    if (tunnelManager) {
+      tunnelManager.stopUpdateChecks();
+      tunnelManager.stop();
+    }
+  } catch (err) {
+    (global.logger || console).warn('Error stopping tunnel before restart', { error: err.message });
+  }
+}
 
 // Cleanup on app exit
 app.on('will-quit', async () => {
