@@ -60,8 +60,11 @@ class UDiscordCallBack: RestCallback
 		JsonSerializer js = new JsonSerializer();
 		string error;
 		js.ReadFromString(user, data, error);
-		if (error != ""){
-			UFLog.Err("[UDiscordCallBack] Error: " + error);
+		if (error != "" || !user){
+			// Malformed/empty 200 body (e.g. a proxy error page) leaves user null - bail before
+			// dereferencing it below.
+			UFLog.Err("[UDiscordCallBack] Failed to parse Discord response: " + error);
+			return;
 		}
 		if (user.Status && user.Status == "Success" && user.id && user.id != "0"){
 			OnDiscordUserReceived(UDiscordUser.Cast(user));

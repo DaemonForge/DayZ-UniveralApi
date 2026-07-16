@@ -55,8 +55,8 @@ modded class MissionServer
         
         Print("[YourMod] Framework is ready! Server ID: " + UF().GetServerID());
         
-        // Safe to start loading data
-        UF().globals().Load("YourMod", "Config", this, "OnConfigLoaded");
+        // Safe to start loading data (globals are per-mod: no per-key argument)
+        UF().globals().Load("YourMod", this, "OnConfigLoaded");
     }
 }
 

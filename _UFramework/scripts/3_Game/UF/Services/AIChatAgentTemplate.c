@@ -55,15 +55,19 @@ class UAIChatAgent<Class T> extends Managed {
     protected string m_SchemaName;
     protected string m_JsonSchema;
 
-    // Pending chat request while session is being created
-    protected string m_PendingMessage;
-    protected Class m_PendingHandler;
-    protected string m_PendingHandlerFn;
-    
-    // Weak handle to the current polling callback. The CallQueue holds the strong
-    // ref until the delayed poll fires; a strong ref here would leak agent+callback
-    // if the queued poll never executes (e.g. mission teardown).
-    protected UFCallbackBase m_PendingPollCallback;
+    // Chat requests queued while the session is being created. Queueing (instead of a single
+    // pending slot) means concurrent Chat() calls before the session exists all get sent once
+    // it is ready, and only ONE CreateSession is issued (m_Creating guard) instead of spawning a
+    // duplicate session per call and dropping all but the last message.
+    protected ref array<ref UFAIChatPending> m_PendingRequests;
+    protected bool m_Creating;
+
+    // Strong handle to the current polling callback. CALL_CATEGORY_SYSTEM CallLater does NOT keep
+    // its bound target alive, so without this ref the poll callback is freed during the 1s delay
+    // before ExecutePoll runs (dropping the poll / use-after-free). ExecutePoll clears this ref,
+    // breaking the temporary agent<->callback cycle; a mission teardown that clears the queue
+    // mid-poll can leak one agent+callback - a bounded cost versus breaking every polled response.
+    protected ref UFCallbackBase m_PendingPollCallback;
     
     // Configurable poll timeout in seconds (default 90)
     protected int m_PollTimeout;
@@ -74,6 +78,8 @@ class UAIChatAgent<Class T> extends Managed {
         m_MaxHistory = 25;
         m_KBId = "";
         m_PollTimeout = 90;
+        m_Creating = false;
+        m_PendingRequests = new array<ref UFAIChatPending>;
         m_History = new array<autoptr UAIChatHistoryEntry>;
         m_StaticContext = new array<autoptr UAIChatContext>;
         m_Tools = new array<autoptr UAIChatToolDef>;
@@ -272,12 +278,13 @@ class UAIChatAgent<Class T> extends Managed {
         }
 
         if (!m_Ready){
-            // Need to create session first
-            UFLog.Debug("[UAIChatAgent<T>] Chat - Session not ready, creating...");
-            m_PendingMessage = input;
-            m_PendingHandler = handler;
-            m_PendingHandlerFn = handlerFn;
-            CreateSession();
+            // Queue the request; only issue CreateSession once - concurrent Chat() calls share it.
+            UFLog.Debug("[UAIChatAgent<T>] Chat - Session not ready, queueing request");
+            m_PendingRequests.Insert(new UFAIChatPending(input, handler, handlerFn));
+            if (!m_Creating){
+                m_Creating = true;
+                CreateSession();
+            }
             return;
         }
 
@@ -294,8 +301,7 @@ class UAIChatAgent<Class T> extends Managed {
         int cid = ai.Create(SystemInstructions(), "JSON", schema, GetModel(), m_MaxHistory, new UAIChatAgentCreateCB<T>(this, ""), m_KBId, AllowedPlayers(), GetMod());
         if (cid == -1){
             Error2("[UF][UAIChatAgent<T>] CreateSession", "Failed to create AI chat session");
-            CallHandlerError(m_PendingHandler, m_PendingHandlerFn, -1);
-            ClearPending();
+            FailPending();
         } else {
             UFLog.Debug("[UAIChatAgent<T>] CreateSession - Request sent, CID: " + cid);
         }
@@ -304,28 +310,28 @@ class UAIChatAgent<Class T> extends Managed {
     void OnSessionCreated(string chatId){
         m_ChatId = chatId;
         m_Ready = true;
-        string hasPending = "no";
-        if (m_PendingMessage != "") hasPending = "yes";
-        UFLog.Debug("[UAIChatAgent<T>] OnSessionCreated - ChatId: " + chatId + ", KBId: " + m_KBId + ", PendingMessage: " + hasPending);
+        m_Creating = false;
+        UFLog.Debug("[UAIChatAgent<T>] OnSessionCreated - ChatId: " + chatId + ", KBId: " + m_KBId + ", Pending: " + m_PendingRequests.Count());
 
-        if (m_PendingMessage != "" && m_PendingHandler){
-            UFLog.Debug("[UAIChatAgent<T>] OnSessionCreated - Sending pending message");
-            SendMessage(m_PendingMessage, m_PendingHandler, m_PendingHandlerFn);
-            ClearPending();
+        foreach (UFAIChatPending p : m_PendingRequests){
+            if (p) SendMessage(p.Message, p.Handler, p.HandlerFn);
         }
+        m_PendingRequests.Clear();
     }
 
     void OnSessionCreateFailed(string error){
         UFLog.Debug("[UAIChatAgent<T>] OnSessionCreateFailed - Error: " + error);
         Error2("[UF][UAIChatAgent<T>] OnSessionCreateFailed", error);
-        CallHandlerError(m_PendingHandler, m_PendingHandlerFn, -1);
-        ClearPending();
+        FailPending();
     }
 
-    protected void ClearPending(){
-        m_PendingMessage = "";
-        m_PendingHandler = NULL;
-        m_PendingHandlerFn = "";
+    // Session creation failed: notify every queued request and clear the queue.
+    protected void FailPending(){
+        m_Creating = false;
+        foreach (UFAIChatPending p : m_PendingRequests){
+            if (p) CallHandlerError(p.Handler, p.HandlerFn, -1);
+        }
+        m_PendingRequests.Clear();
     }
 
     protected void SendMessage(string input, Class handler, string handlerFn){

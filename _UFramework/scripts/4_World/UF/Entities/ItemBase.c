@@ -102,7 +102,7 @@ modded class ItemBase {
 	override bool DescriptionOverride(out string output) {
 		string name = ConfigGetString("descriptionShort");
 		bool rValue = false;
-		if (super.NameOverride(output)){
+		if (super.DescriptionOverride(output)){
 			name = output;
 			rValue = true;
 		}

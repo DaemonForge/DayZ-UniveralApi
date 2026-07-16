@@ -20,12 +20,16 @@ class UFStatus extends StatusObject {
 		TStringArray ApiVerMap = {};
 		version.Split(".", ModVerMap);
 		Version.Split(".", ApiVerMap);
-		int ModMajor = ModVerMap.Get(0).ToInt();
-		int ModMinor = ModVerMap.Get(1).ToInt();
-		int ModPatch = ModVerMap.Get(2).ToInt();
-		int ApiMajor = ApiVerMap.Get(0).ToInt();
-		int ApiMinor = ApiVerMap.Get(1).ToInt();
-		int ApiPatch = ApiVerMap.Get(2).ToInt();
+		// Tolerate version strings that aren't exactly x.y.z (missing segments default to 0)
+		// instead of indexing past the end of the split result and throwing.
+		int ModMajor = 0; int ModMinor = 0; int ModPatch = 0;
+		int ApiMajor = 0; int ApiMinor = 0; int ApiPatch = 0;
+		if (ModVerMap.Count() > 0) ModMajor = ModVerMap.Get(0).ToInt();
+		if (ModVerMap.Count() > 1) ModMinor = ModVerMap.Get(1).ToInt();
+		if (ModVerMap.Count() > 2) ModPatch = ModVerMap.Get(2).ToInt();
+		if (ApiVerMap.Count() > 0) ApiMajor = ApiVerMap.Get(0).ToInt();
+		if (ApiVerMap.Count() > 1) ApiMinor = ApiVerMap.Get(1).ToInt();
+		if (ApiVerMap.Count() > 2) ApiPatch = ApiVerMap.Get(2).ToInt();
 		if (ModMajor > ApiMajor){
 			return 3;
 		} 

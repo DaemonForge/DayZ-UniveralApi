@@ -19,8 +19,8 @@ modded class MissionServer
         // Safe to make API calls here - server auth token is ready
         Print("[MyMod] Server UFrameworkReady - Starting data sync");
         
-        // Example: Load global config
-        UF().globals().Load("MyMod", "serverConfig", this, "OnConfigLoaded");
+        // Example: Load global config (globals are per-mod: no per-key argument)
+        UF().globals().Load("MyMod", this, "OnConfigLoaded");
         
         // Example: Start scheduled tasks
         UF().Cron().runEndless(300, this, "PeriodicSync", NULL); // Every 5 minutes
@@ -192,13 +192,13 @@ UF().db(PLAYER_DB).Load("MyMod", playerGuid, this, "OnLoaded");
 ### Globals Endpoint
 
 ```enforce
-// globals() - Server-wide key-value store
+// globals() - Server-wide per-mod store (one JSON document per mod, no per-key argument)
 // Clients can read, only server can write
-UF().globals().Load("MyMod", "serverStatus", this, "OnLoaded");
+UF().globals().Load("MyMod", this, "OnLoaded");
 
 // Server-only write:
 if (GetGame().IsServer()){
-    UF().globals().Save("MyMod", "serverStatus", "{\"online\":true}");
+    UF().globals().Save("MyMod", "{\"online\":true}");
 }
 ```
 
@@ -221,7 +221,7 @@ void OnDataLoaded(int cid, int status, string oid, string data){
         // Record doesn't exist - create defaults
         CreateDefaults();
     } else {
-        Print("[MyMod] Failed to load: " + UFStatusMessage(status));
+        Print("[MyMod] Failed to load: " + UUtil.StatusToString(status));
     }
 }
 ```
@@ -733,7 +733,7 @@ void OnCallback(int cid, int status, string oid, string data){
             // Auth failed - token may have expired
             Print("[MyMod] Auth error - requesting new token");
             break;
-        case UF_SERVER_ERROR:
+        case UF_SERVERERROR:
             // Backend issue - maybe retry later
             ScheduleRetry();
             break;
@@ -743,11 +743,11 @@ void OnCallback(int cid, int status, string oid, string data){
 }
 ```
 
-### Use UFStatusMessage for Logging
+### Use UUtil.StatusToString for Logging
 
 ```enforce
 if (status != UF_SUCCESS){
-    Print("[MyMod] Operation failed: " + UFStatusMessage(status));
+    Print("[MyMod] Operation failed: " + UUtil.StatusToString(status));
 }
 ```
 

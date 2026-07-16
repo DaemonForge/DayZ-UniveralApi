@@ -790,13 +790,15 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;
 		}
-		int cid = -1;		
-		string url = UFConfig().GetBaseURL() + "Images/Discord/" + guid;
-		
+		int cid = -1;
+
 		autoptr UFRestCallBackBase ncb = new UFDLDiscordAvatarCallback(filename);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
-		g_UFramework.Post(url, "{}", rcb);
-	
+		// Route through the inherited auth-attaching Post (like TTSDownload) instead of the
+		// static UFramework.Post, which sets the header to "application/json" and leaves the
+		// request unauthenticated - Images/Discord/:GUID requires player-or-server auth.
+		Post("Images/Discord/" + guid, "{}", rcb);
+
 		return cid;
 	}
 }

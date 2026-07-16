@@ -49,10 +49,10 @@ class UFDownloadTTS : UFRestCallBackBase
 	};
 	
 	override void OnSuccess(string data, int dataSize) {
-        if (data && dataSize > 1 && data != "" && data != "Error")
+		// The service returns plain status words ("NotFound"/"Pending"/"Error") with HTTP 200
+		// when the job isn't ready; only a real base64 file body should be saved.
+        if (data && dataSize > 1 && data != "" && data != "Error" && data != "NotFound" && data != "Pending")
         {
-			int ln = m_oid.Length() - 12;
-			int rnd = Math.RandomInt(100,990);
 			string filename =  "$saves:" + m_oid + ".mp4";
             UUtil.SaveBase64ToFileSplit(data, filename);
 			UFLog.Debug("[UFDownloadAudio] File '" + filename + "' saved successfully.");
@@ -60,7 +60,7 @@ class UFDownloadTTS : UFRestCallBackBase
 			super.OnSuccess(data,dataSize);
 			return
         }
-        UFLog.Err("[UFDownloadAudio] an error occured");
+        UFLog.Err("[UFDownloadAudio] TTS download not saved - response was not a file (data: " + data + ")");
 		super.OnSuccess(data,dataSize);
 	}
 
@@ -89,17 +89,22 @@ class UFDownloadTTS : UFRestCallBackBase
 class UDLTTSNestedCallback : UNestedCallBack
 {
 	override void OnSuccess(string data, int dataSize) {
+		if (!m_CB){
+			return; //terminal event already handled for this request (engine double-fire)
+		}
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnSuccess");
-			super.OnSuccess(data, dataSize);
+			super.OnSuccess(data, dataSize); // super drops the canceled response and clears the callback
 			return;
 		}
-		if (dataSize <= 1 || data == "" ){
-			GetCB().OnError(UF_EMPTY, m_UFid);
-			super.OnSuccess(data, dataSize);
+		// The service returns plain status words ("NotFound"/"Pending"/"Error") with HTTP 200
+		// when the job isn't ready; only a real base64 file body should be saved. For anything
+		// else, hand super an empty body so it forwards UF_EMPTY and clears the callback once -
+		// never dispatch to GetCB() directly here or the caller fires twice.
+		if (dataSize <= 1 || data == "" || data == "Error" || data == "NotFound" || data == "Pending"){
+			super.OnSuccess("", 0);
 			return;
 		}
-		int rnd = Math.RandomInt(100,990);
 		string filename =  "$saves:" + GetCB().GetOID() + ".mp4";
         UUtil.SaveBase64ToFile(data, filename);
 		UFLog.Debug("[UFDownloadTTS] File '" + filename + "' saved successfully.");
@@ -145,7 +150,18 @@ class UDLTTSCallback : UFCallbackBase {
 		
 	override void OnSuccess(string jsonData, int cid) {
 		if (GetInstance() && Function != ""){
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, UF_SUCCESS, OID, "Success"));
+			// The Generate response ({"TTSId": jobId}) carries the only copy of the job id.
+			// Forward it as the audioId (3rd param), which the caller feeds to TTSStatus/TTSDownload.
+			string ttsId = "";
+			autoptr UTTSStatus resp;
+			if (UJSONHandler<UTTSStatus>.FromString(jsonData, resp) && resp){
+				ttsId = resp.TTSId;
+			}
+			int rstatus = UF_SUCCESS;
+			if (ttsId == ""){
+				rstatus = UF_ERROR;
+			}
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, rstatus, ttsId, "Success"));
 		}
 	}
 }

@@ -108,8 +108,8 @@ class UEntityStore extends UFObject_Base {
 	int m_QuickBarSlot;
 	int m_Agents;
 	int m_Cleanness;
-	protected autoptr array<autoptr UZoneData> m_HealthZones;
-	
+	protected autoptr array<autoptr UZoneData> m_HealthZones = new array<autoptr UZoneData>;
+
 	protected autoptr array<autoptr UEntityStore> m_Cargo;
 	
 	bool m_IsMagazine;
@@ -119,8 +119,8 @@ class UEntityStore extends UFObject_Base {
 	autoptr array<int> m_FireModes;
 	autoptr UAmmoData m_ChamberedRound;
 	
-	protected autoptr array<autoptr UMetaData> m_MetaData;
-	
+	protected autoptr array<autoptr UMetaData> m_MetaData = new array<autoptr UMetaData>;
+
 	void UEntityStore(EntityAI item = NULL){
 		if (!item) return;
 		SaveEntity(item, true);

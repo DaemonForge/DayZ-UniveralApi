@@ -9,7 +9,9 @@ class UApiForwarder extends Managed{
 	
 	void UApiForwarder( string url, string body = "{}", array<autoptr UApiHeaders> headers = NULL ){
 		URL = url;
-		if (headers == NULL){
+		if (headers){
+			Headers = headers;
+		} else {
 			Headers.Insert(new UApiHeaders("Content-Type", "application/json"));
 		}
 		Body = body;

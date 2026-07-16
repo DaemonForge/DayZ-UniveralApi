@@ -255,10 +255,11 @@ router.post('/Generate/:VoiceID', requirePlayerOrServerAuth, async (req, res) =>
 });
 
 /*
-  GET /Status/:TTSId
-  Returns the current job status.
+  POST /Status/:TTSId
+  Returns the current job status. (POST to match the DayZ mod's REST plumbing, which is
+  POST-only and the sole caller of this route - the other TTS routes are already POST.)
 */
-router.get('/Status/:TTSId', requirePlayerOrServerAuth, async (req, res) => {
+router.post('/Status/:TTSId', requirePlayerOrServerAuth, async (req, res) => {
   try {
     const { TTSId } = req.params;
     const job = await AudioModel.getJob(TTSId);

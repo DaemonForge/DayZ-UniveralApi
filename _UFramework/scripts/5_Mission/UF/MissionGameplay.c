@@ -78,6 +78,10 @@ modded class MissionGameplay extends MissionBase
 		UF().Cron().Remove(this, "RequestNewAuthToken");
 		UF().Cron().Remove(this, "LogTokenStatus");
 		UF().Cron().Remove(this, "ReCheckDiscord");
+		// Cancel pending startup auth retries: they were scheduled on the SYSTEM queue (which
+		// survives mission teardown) and would otherwise fire StartupAuthRetry on this freed
+		// mission instance after a disconnect within the first 60s.
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(this.StartupAuthRetry);
 		// Suppress in-flight REST responses that would land after teardown
 		// (server transfer disconnect/reconnect window)
 		UF().CancelAllPendingCalls();
@@ -239,7 +243,9 @@ modded class MissionGameplay extends MissionBase
         if (m_DiscordKeyDown && !isDiscordKeyPressed)
         {
             // On release, if the hold time was less than the threshold, treat it as a tap.
-            if (m_DiscordKeyDownTime < m_DiscordHoldThreshold && !GetDiscordLoggedInWidget().IsSet())
+            // Gate on IsDiscordEnabled() (like the hold branch) and null-guard the widget:
+            // GetDiscordLoggedInWidget() returns null during the teardown window.
+            if (m_DiscordKeyDownTime < m_DiscordHoldThreshold && UF().IsDiscordEnabled() && GetDiscordLoggedInWidget() && !GetDiscordLoggedInWidget().IsSet())
             {
                 // Open the URL. This will not execute if the hotkey was held.
                 g_Game.OpenURL(UF().ds().Link());

@@ -129,7 +129,9 @@ modded class Math
 			max = min;
 			min = tmp;
 		}
-		int number = Math.AbsInt(GetAndRemoveNumber());
+		// number must be float so the division below is float division, not truncating
+		// int division (which would make num 0 for every pool value and always return min).
+		float number = Math.AbsInt(GetAndRemoveNumber());
 		float num = number / int.MAX;
 		float diff = max - min;
 		float dnum = diff * num;

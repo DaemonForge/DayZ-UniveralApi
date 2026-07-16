@@ -14,7 +14,8 @@ class UQueueHandler<Class T> extends UQueueHandlerBase
 	 * @return int Call ID
 	 */
 	override int Read(){
-		return UF().Msg().Read(m_mod, m_queue, new UFMsgCallback<T>(this, "readCB", m_queue));
+		// Honour the configured per-poll limit (m_limit defaults to -1 = all, so unlimited handlers are unchanged).
+		return UF().Msg().Read(m_mod, m_queue, m_limit, new UFMsgCallback<T>(this, "readCB", m_queue));
 	}
 	
 	/**
@@ -94,7 +95,8 @@ class UStringQueueHandler extends UQueueHandlerBase
 	 * @return int Call ID
 	 */
 	override int Read(){
-		return UF().Msg().Read(m_mod, m_queue, new UFMsgStringCallback(this, "readCB", m_queue));
+		// Honour the configured per-poll limit (m_limit defaults to -1 = all, so unlimited handlers are unchanged).
+		return UF().Msg().Read(m_mod, m_queue, m_limit, new UFMsgStringCallback(this, "readCB", m_queue));
 	}
 	
 	/**
@@ -252,14 +254,23 @@ class UQueueHandlerBase extends Managed
 	 * Prevents overlapping reads
 	 */
 	void CheckQueue(){
-		// Don't start new read if one is in progress or we're destroying
-		if (m_ReadInProgress || m_IsDestroying){
+		if (m_IsDestroying){
 			return;
 		}
-		
+		// Don't start a new read while one is genuinely in flight. But if the flag is set while
+		// the read is no longer registered with the framework, the previous read was canceled
+		// (e.g. CancelAllPendingCalls at mission teardown) and readCB never fired to clear it -
+		// self-heal so a surviving handler resumes polling instead of wedging for the session.
+		if (m_ReadInProgress){
+			if (m_LastReadCall > 0 && UF().IsCallPending(m_LastReadCall)){
+				return;
+			}
+			m_ReadInProgress = false;
+		}
+
 		m_ReadInProgress = true;
 		m_LastReadCall = Read();
-		
+
 		// If read failed to start, mark as not in progress
 		if (m_LastReadCall < 0){
 			m_ReadInProgress = false;

@@ -1280,6 +1280,19 @@ class UFramework extends Managed {
 	bool IsCallCanceled(int cid){
 		return (m_CanceledCalls.Find(cid) != -1);
 	}
+
+	/**
+	 * Checks if a call is still registered/in-flight (not yet completed or cleared).
+	 *
+	 * @param cid Call ID to check
+	 * @return True if the call is still pending
+	 *
+	 * @note Lets callers detect a read that was canceled (and dropped without its callback
+	 *       firing) so they don't wait on it forever.
+	 */
+	bool IsCallPending(int cid){
+		return (m_UCallBacks && m_UCallBacks.Contains(cid));
+	}
 	
 	/**
 	 * CRON job - logs REST/callback/cron counters every 10 minutes.

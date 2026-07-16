@@ -2,6 +2,10 @@
 
 class UScriptExec
 {
+	// ponytail: unbounded - modules accumulate for the process lifetime with no eviction.
+	// Fine for occasional admin execution; add a Clear() on mission end if a server drives
+	// UScriptExec frequently (e.g. webhook-triggered). Not auto-cleared here because a loaded
+	// module may hold pending CallLater work or a live instance a premature free would destroy.
 	static ref array<ScriptModule> m_ScriptModules = new array<ScriptModule>;
     // fire and forget, method style execution
     static void Func(string code, bool deleteFile = true)
@@ -166,6 +170,10 @@ class UScriptExec
 	static bool SpawnScriptBase(string className, out UFScriptBase instance){
 		if (className.ToType()){
 			instance = UFScriptBase.Cast(className.ToType().Spawn());
+			if (!instance){
+				Error2("[UF][SPAWN]", "'" + className + "' isn't a UFScriptBase - couldn't spawn");
+				return false;
+			}
 			instance.Init();
 			return true;
 		}

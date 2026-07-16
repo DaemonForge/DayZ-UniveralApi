@@ -24,9 +24,8 @@ class UDBCallBack : UFRestCallBackBase
 	protected Class Instance;
 	protected string Function;
 	protected string OID;
-	protected int CallId;
 
-	
+
 	protected Class GetInstance(){
 		return Instance;
 	}
@@ -42,7 +41,11 @@ class UDBCallBack : UFRestCallBackBase
 	void UDBCallBack(Class instance, string function, int id, string oid){
 		Instance = instance;
 		Function = function;
-		CallId = id;
+		// 'id' is -1 at construction; RegisterCall() assigns the real call id into the
+		// inherited m_UFid via SetId(). Everything below uses m_UFid so the cid delivered
+		// to the callback (and the id cancellation is checked against) matches the id
+		// RegisterCall() returned to the caller.
+		m_UFid = id;
 		OID = oid;
 	}
 	
@@ -55,8 +58,8 @@ class UDBCallBack : UFRestCallBackBase
 	 * @param errorCode The REST error code (ERestResultState)
 	 */
 	override void OnError(int errorCode) {
-		if (UF().IsCallCanceled(CallId)){
-			UFLog.Debug("Call " + CallId + " not called as it was requested to be canceled - OnError " + UF().ErrorToString(errorCode));
+		if (UF().IsCallCanceled(m_UFid)){
+			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnError " + UF().ErrorToString(errorCode));
 			super.OnError(errorCode);
 			return;
 		}
@@ -65,7 +68,7 @@ class UDBCallBack : UFRestCallBackBase
 			rstatus = UF_CLIENTERROR;
 		}
 		if (GetInstance() && Function != ""){
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(CallId, rstatus, OID, "{}"));
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(m_UFid, rstatus, OID, "{}"));
 		}
 		super.OnError(errorCode);
 	};
@@ -77,13 +80,13 @@ class UDBCallBack : UFRestCallBackBase
 	 * Checks if the call was canceled before invoking the callback.
 	 */
 	override void OnTimeout() {
-		if (UF().IsCallCanceled(CallId)){
-			UFLog.Debug("Call " + CallId + " not called as it was requested to be canceled - OnTimeout");
+		if (UF().IsCallCanceled(m_UFid)){
+			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnTimeout");
 			super.OnTimeout();
 			return;
 		}
 		if (GetInstance() && Function != ""){
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(CallId, UF_TIMEOUT, OID, "{}"));
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(m_UFid, UF_TIMEOUT, OID, "{}"));
 		}
 		super.OnTimeout();
 	};
@@ -99,8 +102,8 @@ class UDBCallBack : UFRestCallBackBase
 	 * @param dataSize Size of the response data
 	 */
 	override void OnSuccess(string data, int dataSize) {
-		if (UF().IsCallCanceled(CallId)){
-			UFLog.Debug("Call " + CallId + " not called as it was requested to be canceled - OnSuccess");
+		if (UF().IsCallCanceled(m_UFid)){
+			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnSuccess");
 			super.OnSuccess(data, dataSize);
 			return;
 		}
@@ -109,7 +112,7 @@ class UDBCallBack : UFRestCallBackBase
 			rstatus = UF_EMPTY;
 		}
 		if (GetInstance() && Function != ""){
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(CallId, rstatus, OID, data));
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(m_UFid, rstatus, OID, data));
 		}
 		super.OnSuccess(data, dataSize);
 	};

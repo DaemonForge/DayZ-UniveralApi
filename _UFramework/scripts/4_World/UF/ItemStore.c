@@ -59,11 +59,13 @@ modded class UEntityStore extends UFObject_Base {
 				for (i = 0; i < items.Count(); i++){
 					EntityAI child_item = EntityAI.Cast(items.Get(i));
 					if (!m_Cargo){m_Cargo = new array<autoptr UEntityStore>;}
-					if (child_item && ( item.GetInventory().HasEntityInCargo(child_item) || item.GetInventory().HasAttachment(child_item) ) ){
+					// LEVELORDER enumeration includes the container itself and deeper descendants;
+					// only direct cargo/attachments are stored here, grandchildren are captured by
+					// the recursive UEntityStore(child_item) constructor. Skip (don't break) on the
+					// container itself (element 0) and on non-direct children.
+					if (child_item && child_item != item && ( item.GetInventory().HasEntityInCargo(child_item) || item.GetInventory().HasAttachment(child_item) ) ){
 						UEntityStore crg_itemstore = new UEntityStore(child_item);
 						m_Cargo.Insert(crg_itemstore);
-					} else {
-						break;
 					}
 				}
 			}
@@ -180,10 +182,9 @@ modded class UEntityStore extends UFObject_Base {
 		EntityAI item;
 		if (parent == NULL){
 			item = EntityAI.Cast(g_Game.CreateObject(m_Type, "0 0 0"));
-		} 
-		if (m_Slot == -1) {
+		} else if (m_Slot == -1) {
 			item = EntityAI.Cast(parent.GetInventory().CreateEntityInCargoEx(m_Type, m_Idx, m_Row, m_Col, m_Flip));
-			
+
 		} else if (m_IsInHands){
 			PlayerBase player = PlayerBase.Cast(parent.GetHierarchyRootPlayer());
 			if ( player ) {
@@ -273,7 +274,7 @@ modded class UEntityStore extends UFObject_Base {
 		Weapon_Base weap;
 		if (m_IsWeapon && Class.CastTo(weap, item)){
 			int m_CurrentMuzzle = GetInt("m_CurrentMuzzle");
-			if (m_CurrentMuzzle >= weap.GetMuzzleCount() || m_CurrentMuzzle < 0){
+			if (m_CurrentMuzzle >= 0 && m_CurrentMuzzle < weap.GetMuzzleCount()){
 				weap.SetCurrentMuzzle(m_CurrentMuzzle);
 			}
 		}
@@ -322,7 +323,7 @@ modded class UEntityStore extends UFObject_Base {
 			count = m_Quantity;
 			mag.ServerSetAmmoCount(count);
 			for (i = 0; i < mag.GetAmmoCount(); i++){
-				if (i > m_MagAmmo.Count()){break;}
+				if (!m_MagAmmo || i >= m_MagAmmo.Count()){break;}
 				if (m_MagAmmo.Get(i) && m_MagAmmo.Get(i).dmg() >= 0 && m_MagAmmo.Get(i).cartTypeName() != "" && m_MagAmmo.Get(i).cartIndex() == i){
 					dmg = m_MagAmmo.Get(i).dmg();
 					cartType = m_MagAmmo.Get(i).cartTypeName();

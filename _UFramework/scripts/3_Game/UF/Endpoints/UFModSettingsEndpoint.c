@@ -167,8 +167,8 @@ class UFModSettingsEndpoint extends UFBaseEndpoint {
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;
 		}
-		int cid = g_UFramework.CallId();
-		
+		int cid = -1; // RegisterCall() assigns the real id below (matches every other endpoint)
+
 		if (!modId || modId == "" || !tmpl || tmpl == ""){
 			UFLog.Err("[UFModSettingsEndpoint] Register: modId and template are required");
 			return -1;

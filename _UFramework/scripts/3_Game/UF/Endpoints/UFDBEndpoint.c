@@ -925,9 +925,9 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 
 		string endpoint = "Query/Update/" + mod;
-		
-		autoptr UUpdateData updatedata = new UUpdateData(element, value, operation);
-		
+
+		autoptr UDBQueryUpdate updatedata = new UDBQueryUpdate(query, element, value, operation);
+
 		cb.SetOID(mod); //Only sets if not set
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));

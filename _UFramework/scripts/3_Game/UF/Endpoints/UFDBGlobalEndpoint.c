@@ -297,28 +297,42 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 	 * @usage UF().globals().Update("MyMod", "status", "\"active\"", UpdateOpts.SET, this, "OnUpdated");
 	 * @note For strings, must quote: Update(mod, "name", "\"ServerName\"");
 	 */	
-	int Update(string mod, string element, string value, string operation = UpdateOpts.SET, Class cbInstance = NULL, string cbFunction = "") {	
+	// Overloads are disambiguated by arity (no default callback params) so a wrapped
+	// UFCallback is never silently bound to the Class cbInstance slot. See Transaction above.
+	int Update(string mod, string element, string value, string operation = UpdateOpts.SET) {
+		return UpdateInternal(mod, element, value, operation, new USilentCallBack());
+	}
+
+	int Update(string mod, string element, string value, string operation, UFCallbackBase cb) {
+		if (cb){ cb.SetOID(mod); } //Only sets if not set
+		return UpdateInternal(mod, element, value, operation, new UNestedCallBack(cb));
+	}
+
+	int Update(string mod, string element, string value, string operation, Class cbInstance, string cbFunction) {
+		autoptr UFRestCallBackBase DBCBX;
+		if (cbInstance && cbFunction != ""){
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, -1, mod);
+		} else {
+			DBCBX = new USilentCallBack();
+		}
+		return UpdateInternal(mod, element, value, operation, DBCBX);
+	}
+
+	protected int UpdateInternal(string mod, string element, string value, string operation, UFRestCallBackBase DBCBX) {
 		if (!g_UFramework){
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;
 		}
 		int cid = -1;
-		autoptr UFRestCallBackBase DBCBX;
-		if (cbInstance && cbFunction != ""){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, mod);
-		} else {
-			DBCBX = new USilentCallBack();
-		}
-		
 		string endpoint = "Update/" + mod;
-		
+
 		autoptr UUpdateData updatedata = new UUpdateData(element, value, operation);
-		
+
 		if ( element && updatedata && DBCBX){
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(DBCBX, cid));
 			Post(endpoint, updatedata.ToJson(), rcb);
 		} else {
-			UFLog.Err("[Api] Error Transaction " + mod);
+			UFLog.Err("[Api] Error Update " + mod);
 			cid = -1;
 		}
 		return cid;

@@ -222,10 +222,10 @@ class UniversalRest extends Managed
 			UFLog.Err("[Api] Error Transaction " +  mod);
 		}
 		if (cid == -1){
-			Error2("[UF] Error failed to register callback with UF", "GetAuth");
+			Error2("[UF] Error failed to register callback with UF", "GlobalsTransaction");
 		}
 	}
-	
+
 	//String Values must be wrapped with Quotes example string newValue = "\"NewValue\""
 	static void GlobalsUpdate(string mod, string element, string value, UFRestCallBackBase UCBX = NULL) {
 		if (!g_UFramework){
