@@ -794,10 +794,12 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 
 		autoptr UFRestCallBackBase ncb = new UFDLDiscordAvatarCallback(filename);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
-		// Route through the inherited auth-attaching Post (like TTSDownload) instead of the
-		// static UFramework.Post, which sets the header to "application/json" and leaves the
-		// request unauthenticated - Images/Discord/:GUID requires player-or-server auth.
-		Post("Images/Discord/" + guid, "{}", rcb);
+		// Images/Discord/:GUID is mounted at the API ROOT, not under this endpoint's
+		// "Discord/" base - so use PostToRoot, NOT the inherited Post (which would
+		// prepend "Discord/" and hit the non-existent /Discord/Images/Discord/:GUID,
+		// a 404 that surfaced as EREST_ERROR_CLIENTERROR on the client). PostToRoot
+		// still attaches auth, which the route requires.
+		PostToRoot("Images/Discord/" + guid, "{}", rcb);
 
 		return cid;
 	}

@@ -75,6 +75,21 @@ class UFBaseEndpoint extends Managed {
 	 */
 	protected RestContext Api()
 	{
+		return ApiFor(EndpointBaseUrl());
+	}
+
+	/**
+	 * ApiFor
+	 *
+	 * Same as Api() but for an explicit base URL. Lets a call target a route
+	 * mounted OUTSIDE this endpoint's sub-path (e.g. the Discord endpoint
+	 * reaching the root-mounted Images/Discord route) while still attaching auth.
+	 *
+	 * @param baseUrl The REST context base URL to use
+	 * @return A configured RestContext ready for POST requests, or null on error
+	 */
+	protected RestContext ApiFor(string baseUrl)
+	{
 		RestApi clCore = GetRestApi();
 		if (!clCore)
 		{
@@ -86,8 +101,7 @@ class UFBaseEndpoint extends Managed {
 			clCore.SetOption(ERestOption.ERESTOPTION_READOPERATION, UF_REST_READ_TIMEOUT);
 			clCore.EnableDebug(false);
 		}
-		
-		string baseUrl = EndpointBaseUrl();
+
 		if (baseUrl == "" || baseUrl == "null"){
 			Error2("[UF] UFBaseEndpoint::Api()", "BaseURL is empty or null - config not loaded?");
 			return null;
@@ -126,6 +140,40 @@ class UFBaseEndpoint extends Managed {
 		RestContext ctx = Api();
 		if (!ctx){
 			Error2("[UF] UFBaseEndpoint::Post()", "Api() returned null - cannot make request to: " + route);
+			UCBX.OnError(ERestResultState.EREST_ERROR);
+			return;
+		}
+		ctx.POST(UCBX, route, jsonString);
+	}
+
+	/**
+	 * PostToRoot
+	 *
+	 * Like Post(), but resolves `route` against the API ROOT instead of this
+	 * endpoint's sub-path. Needed for routes mounted outside the endpoint's
+	 * prefix - e.g. Images/Discord/:GUID lives at the root, not under Discord/,
+	 * so the Discord endpoint must NOT prepend "Discord/" to it. Still attaches
+	 * the auth header (unlike the static UFramework.Post).
+	 *
+	 * @param route The API route relative to the base URL root
+	 * @param jsonString The JSON payload to send in the request body
+	 * @param UCBX The callback to handle the response
+	 */
+	protected void PostToRoot(string route, string jsonString, RestCallback UCBX)
+	{
+		if (!UCBX){
+			UFLog.Err("[UFBaseEndpoint] PostToRoot called with null callback for route: " + route + " - callback registration likely failed");
+			return;
+		}
+		UFrameworkConfig cfg = UFConfig();
+		if (!cfg){
+			Error2("[UF] UFBaseEndpoint::PostToRoot()", "UFConfig is null - cannot make request to: " + route);
+			UCBX.OnError(ERestResultState.EREST_ERROR);
+			return;
+		}
+		RestContext ctx = ApiFor(cfg.GetBaseURL());
+		if (!ctx){
+			Error2("[UF] UFBaseEndpoint::PostToRoot()", "Api() returned null - cannot make request to: " + route);
 			UCBX.OnError(ERestResultState.EREST_ERROR);
 			return;
 		}

@@ -8,12 +8,18 @@ const path = require('path');
 const { exec, execSync } = require('child_process');
 const https = require('https');
 const http = require('http');
-const { createLogger, NormalizeToGUID, ensureDirExsist } = require('../utils');
+const { createLogger, NormalizeToGUID, ensureDirExsist, GenerateLimiter } = require('../utils');
 const { requireServerAuth, requirePlayerOrServerAuth } = require('../auth/utils');
 const logger = createLogger(global.logger, 'images');
 
+// Both routes are expensive one-shot ops (up to a 25MB download plus a
+// texconv/ImageMagick subprocess), and there is no poll route, so a router-wide
+// limiter is safe. Placed here (not at Router() creation) because GenerateLimiter
+// is imported above - referencing it earlier would hit the TDZ.
+router.use(GenerateLimiter(global.config.RequestLimitImages || 30, 10));
+
 // Import the Discord utility function.
-const { GetDiscordObj } = require('../discord/dsUtils.js');
+const { GetDiscordObj, RefreshDiscordAvatar } = require('../discord/dsUtils.js');
 const crypto = require('crypto');
 
 // Detect available image conversion tool at startup
@@ -300,14 +306,33 @@ router.post('/Discord/:GUID', requirePlayerOrServerAuth, async (req, res) => {
      const GUID = NormalizeToGUID(req.params.GUID);
      logger.info(`Discord avatar request`, { GUID });
      try {
-          const discordObj = await GetDiscordObj(GUID);
-          if (!discordObj || !discordObj.avatar) {
-                logger.warn(`/Discord/${GUID}: Discord avatar not found`);
+          // rethrow=true: a transient DB failure surfaces via the outer catch
+          // as a retryable 500, not a terminal 404 for a linked player.
+          const discordObj = await GetDiscordObj(GUID, true);
+          if (!discordObj || !discordObj.id || discordObj.id === "0") {
+                logger.warn(`/Discord/${GUID}: Discord not linked`);
                 return res.status(404).send("NotFound");
           }
-          const base64DDS = await convertPngToDdsBase64(discordObj.avatar);
-          logger.debug(`/Discord/${GUID}: Conversion successful`);
-          return res.send(base64DDS);
+          // Try the stored avatar URL first. If it's missing or fails to download
+          // (Discord rotates the avatar hash whenever the user changes their
+          // avatar, so a stored URL can 404), re-fetch the current one via the
+          // bot using the Discord user ID, persist it, and retry once.
+          try {
+                if (!discordObj.avatar) throw new Error("no stored avatar URL");
+                const base64DDS = await convertPngToDdsBase64(discordObj.avatar);
+                logger.debug(`/Discord/${GUID}: Conversion successful`);
+                return res.send(base64DDS);
+          } catch (staleErr) {
+                logger.warn(`/Discord/${GUID}: stored avatar failed (${staleErr.message}) - refreshing from Discord`, { discordId: discordObj.id });
+                const freshUrl = await RefreshDiscordAvatar(GUID, discordObj.id);
+                if (!freshUrl) {
+                     logger.warn(`/Discord/${GUID}: Discord avatar not found`);
+                     return res.status(404).send("NotFound");
+                }
+                const base64DDS = await convertPngToDdsBase64(freshUrl);
+                logger.debug(`/Discord/${GUID}: served refreshed avatar`);
+                return res.send(base64DDS);
+          }
      } catch (err) {
           logger.error(`/Discord/${GUID}: Error: ${err.message}`, {err});
           return res.status(500).send("Error");

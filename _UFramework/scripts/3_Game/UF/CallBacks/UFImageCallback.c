@@ -7,8 +7,15 @@ class UFDLDiscordAvatarCallback : UFRestCallBackBase
 	}
 	
 	override void OnError(int errorCode) {
-		UFLog.Err("[UFDLDiscordAvatarCallback] Save of a File Failed errorCode: " + UUtil.RestErrorToString(errorCode) + "(" + errorCode + ")");
-		
+		// A 4xx (CLIENTERROR) means the service has no avatar for this player
+		// (404 NotFound) or rejected the request - a normal outcome, not a crash.
+		// Log it quietly and keep the default discord icon. Reserve the loud Err
+		// (which writes a crash dump) for genuine server/unknown/timeout failures.
+		if (errorCode == ERestResultState.EREST_ERROR_CLIENTERROR){
+			UFLog.Debug("[UFDLDiscordAvatarCallback] no avatar available for this player (client error " + errorCode + ") - keeping default discord icon");
+		} else {
+			UFLog.Err("[UFDLDiscordAvatarCallback] avatar download failed: " + UUtil.RestErrorToString(errorCode) + "(" + errorCode + ")");
+		}
 		super.OnError(errorCode);
 	};
 	override void OnTimeout() {
@@ -17,7 +24,12 @@ class UFDLDiscordAvatarCallback : UFRestCallBackBase
 	};
 	
 	override void OnSuccess(string data, int dataSize) {
-        if (data && dataSize > 1 && data != "" && data != "Error")
+        // The image service returns short plain-text sentinels for the no-avatar /
+        // error cases ("Error", "NotFound", "BadRequest"). Those are NOT base64 -
+        // feeding them to DecodeBase64 wrote a corrupt .edds (a white/broken avatar)
+        // and, on a non-multiple-of-4 length like "BadRequest", crashed the client.
+        // A real EDDS avatar is thousands of chars, so anything this small is a failure.
+        if (data && dataSize > 256 && data != "Error")
         {
 			string filename =  "$saves:" + m_oid + ".edds";
 			if (FileExist(filename)){
@@ -29,7 +41,7 @@ class UFDLDiscordAvatarCallback : UFRestCallBackBase
 			super.OnSuccess(data,dataSize);
 			return
         }
-        UFLog.Err("[UFDLDiscordAvatarCallback] an error occured");
+        UFLog.Err("[UFDLDiscordAvatarCallback] no avatar image returned (size " + dataSize + ", body: '" + data + "') - keeping default discord icon");
 		super.OnSuccess(data,dataSize);
 	}
 
