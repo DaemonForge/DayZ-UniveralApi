@@ -88,6 +88,8 @@ class DiscordLoggedInWidget extends ScriptedWidgetEventHandler
      */
     void HideAvatar()
     {
+        // Keep m_isShowing in sync so the next ToggleAvatar actually toggles
+        m_isShowing = false;
         if (m_Root)
             m_Root.Show(false);
     }
@@ -99,6 +101,8 @@ class DiscordLoggedInWidget extends ScriptedWidgetEventHandler
      */
     void ShowAvatar()
     {
+        // Keep m_isShowing in sync so the next ToggleAvatar actually toggles
+        m_isShowing = true;
         if (m_Root)
             m_Root.Show(true);
     }

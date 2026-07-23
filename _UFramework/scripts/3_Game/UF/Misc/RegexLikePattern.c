@@ -92,7 +92,16 @@ class URegexLikePattern
 
     // Backtracking / recursion safety
     private const int MAX_DEPTH = 512;
-    
+
+    // ReDoS guard: hard cap on total matcher steps per top-level call. Chained
+    // quantifiers over overlapping classes (e.g. ".*.*!") backtrack in O(n^k),
+    // which MAX_DEPTH does NOT bound (token depth stays tiny). This budget aborts
+    // pathological matches so the interpreted main thread can't freeze. Normal
+    // patterns finish in far fewer steps, so the guard never trips for them.
+    private const int MAX_STEPS = 1000000; // ponytail: bump if a legit huge-but-linear input ever false-trips
+    private int  m_StepBudget;
+    private bool m_StepBudgetWarned;
+
     // Built-in character class definitions
     private static const string CLASS_DIGIT     = "0123456789";
     private static const string CLASS_WORD      = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
@@ -126,7 +135,9 @@ class URegexLikePattern
         m_IsSimpleLiteral = false;
         m_MatchStart      = -1;
         m_MatchEnd        = -1;
-        
+        m_StepBudget      = 0;
+        m_StepBudgetWarned = false;
+
         m_IsValid = ParsePattern(pattern);
         
         if (m_IsValid)
@@ -230,7 +241,8 @@ class URegexLikePattern
     {
         m_MatchStart = -1;
         m_MatchEnd   = -1;
-        
+        m_StepBudget = 0;
+
         if (!m_IsValid)
             return false;
         
@@ -313,7 +325,8 @@ class URegexLikePattern
     {
         m_MatchStart = -1;
         m_MatchEnd   = -1;
-        
+        m_StepBudget = 0;
+
         if (!m_IsValid)
             return false;
             
@@ -354,7 +367,8 @@ class URegexLikePattern
     {
         if (!m_IsValid)
             return 0;
-            
+        m_StepBudget = 0;
+
         string searchText = text;
         if (m_CaseInsensitive)
         {
@@ -699,7 +713,21 @@ class URegexLikePattern
     private bool MatchHere(int pi, string text, int ti, int depth, out int matchLen)
     {
         matchLen = 0;
-        
+
+        // ReDoS guard: count every MatchHere entry (and the greedy consume loop
+        // below) toward a per-top-level-call budget. Once exceeded, fail fast so a
+        // pathological pattern/input can't freeze the interpreted main thread.
+        m_StepBudget++;
+        if (m_StepBudget > MAX_STEPS)
+        {
+            if (!m_StepBudgetWarned)
+            {
+                m_StepBudgetWarned = true;
+                Print("[URegexLikePattern] Step budget (" + MAX_STEPS.ToString() + ") exceeded for pattern '" + m_OriginalPattern + "' - aborting match (input too large or pattern too complex; possible ReDoS).");
+            }
+            return false;
+        }
+
         if (depth > MAX_DEPTH)
             return false; // safety against pathological patterns
 
@@ -776,6 +804,7 @@ class URegexLikePattern
         
         while (maxPos < tLen && SingleMatch(tokenType, lit, spec, negClass, text, maxPos))
         {
+            m_StepBudget++;
             consumed++;
             maxPos++;
         }

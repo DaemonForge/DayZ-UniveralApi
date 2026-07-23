@@ -18,6 +18,12 @@ const SYSTEM_MODS = new Set([
     'AUTH', 'auth', 'Auth',
     'System', 'system', 'SYSTEM',
     'UniversalApiStatus', 'universalapistatus',
+    // Player-document identity fields and the public-data container. Without
+    // these, `ufctl data delete GUID` / `LastUpdate` / `Public` would $unset the
+    // field from EVERY player via updateMany({}, ...) - orphaning records or
+    // wiping all mods' public data in one command. Mirrors models/modData.js.
+    'GUID', 'guid', 'LastUpdate', 'lastupdate', '_id',
+    'Public', 'public',
 ]);
 
 module.exports = function createDirectData(dbUri, dbName) {
@@ -75,7 +81,7 @@ module.exports = function createDirectData(dbUri, dbName) {
                 const players = await coll.find({}, { projection: {} }).toArray();
                 for (const player of players) {
                     for (const key of Object.keys(player)) {
-                        if (key === '_id' || key === 'GUID' || key === 'LastUpdate') continue;
+                        if (key === '_id' || key === 'GUID' || key === 'LastUpdate' || key === 'Public') continue;
                         if (!modMap.has(key)) addModData(key, 'Players (subdocuments)', 0);
                         const entry = modMap.get(key);
                         if (entry) {
@@ -165,7 +171,7 @@ module.exports = function createDirectData(dbUri, dbName) {
      */
     async function deleteModData(modName) {
         if (SYSTEM_MODS.has(modName)) {
-            throw new Error('Cannot delete system/backend data. AUTH and System collections are protected.');
+            throw new Error('Cannot delete system/backend data. AUTH, System, the Public data container, and player identity fields (GUID/LastUpdate) are protected.');
         }
 
         const { client, db } = await connect();

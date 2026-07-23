@@ -117,7 +117,7 @@ class ServerNPCChatManager {
         string systemPrompt = "You are " + npcName + ", a survivor in DayZ. Keep responses short.";
         
         // Parameters: systemMessage, callbackTarget, callbackFunc, model, maxHistory
-        UStringAIChatHandler handler = new UStringAIChatHandler(systemPrompt, this, "OnNPCMessage", "gpt-4o-mini", 25);
+        UStringAIChatHandler handler = UStringAIChatHandler.CreateNew(systemPrompt, this, "OnNPCMessage", "gpt-4o-mini", 25);
         
         // IMPORTANT: Set callback for when creation completes
         handler.NotifyOnCreated("OnChatCreated");
@@ -184,7 +184,7 @@ class ClientNPCChat {
     void OnReceiveChatId(string chatId) {
         m_ChatId = chatId;
         
-        // Connect to the existing chat (no system message = connect mode)
+        // Connect to the existing chat (attach constructor)
         m_Handler = new UStringAIChatHandler(chatId, this, "OnNPCResponse");
         
         // Enable polling for async responses

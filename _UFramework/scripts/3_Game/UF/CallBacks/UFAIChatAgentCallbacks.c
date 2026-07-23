@@ -176,7 +176,7 @@ class UFAIChatAgentSendCB extends UFCallbackBase {
         UFLog.Debug("[UFAIChatAgentSendCB] ScheduleDelayedPoll - CID: " + cid + ", MessageId: " + m_PendingMessageId);
         // Store a reference to prevent garbage collection until CallLater fires
         // The agent keeps us alive by holding the pending poll reference
-        m_Agent.SetPendingPollCallback(this);
+        m_Agent.AddPendingPollCallback(this);
         GetGame().GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(ExecutePoll, 1000, false, cid);
     }
     
@@ -184,7 +184,7 @@ class UFAIChatAgentSendCB extends UFCallbackBase {
         UFLog.Debug("[UFAIChatAgentSendCB] ExecutePoll - CID: " + cid + ", MessageId: " + m_PendingMessageId);
         // Clear the agent's reference to us since we're about to make the API call
         if (m_Agent) {
-            m_Agent.SetPendingPollCallback(NULL);
+            m_Agent.RemovePendingPollCallback(this);
         }
         
         if (!m_Agent) {

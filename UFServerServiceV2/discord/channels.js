@@ -1,16 +1,58 @@
 const client = require("./bot.js");
-const { User, GuildMember, Guild } = require("discord.js");
+const { User, GuildMember, Guild, PermissionFlagsBits, ChannelType } = require("discord.js");
 const { ReMapMessage, GetDiscordObj } = require("./dsUtils");
 const { CheckServerAuth, CheckAuth, AuthPlayerGuid, CheckPlayerAuth } = require("../auth/utils");
 const { createLogger } = require("../utils");
 const logger = createLogger(global.logger, "discord");
 
+// Short-TTL single-flight cache for channel message reads (see GetMessagesChannel). Discord is read
+// live on every request, so without this a channel polled by N players costs N live fetches per
+// interval - untenable at hundreds/thousands of players. Keyed by channel + filter; the per-player
+// permission check stays OUTSIDE the cache (below), so this only shares the message CONTENT, which is
+// identical for everyone allowed to see the channel. Storing the promise synchronously collapses a
+// burst of simultaneous cold-cache calls into ONE fetch (the thundering herd that matters at scale).
+const CHANNEL_MESSAGES_CACHE_MS = 1300;
+const channelMessagesCache = new Map(); // key -> { at: ms, result: Promise<mapped messages> }
+function cachedChannelMessages(cid, filter, produce) {
+    const key = cid + "|" + JSON.stringify(filter);
+    const now = Date.now();
+    const hit = channelMessagesCache.get(key);
+    if (hit && now - hit.at < CHANNEL_MESSAGES_CACHE_MS) return hit.result;
+    // Evict on failure so a transient error isn't served for the whole TTL.
+    const result = produce().catch((e) => { channelMessagesCache.delete(key); throw e; });
+    channelMessagesCache.set(key, { at: now, result });
+    // ponytail: key space is ~channels (clients poll one canonical latest-N filter); only sweep if a
+    // spread of cursors ever grows it, so the map can't leak.
+    if (channelMessagesCache.size > 256)
+        for (const [k, v] of channelMessagesCache)
+            if (now - v.at >= CHANNEL_MESSAGES_CACHE_MS) channelMessagesCache.delete(k);
+    return result;
+}
+
+// UChannelCreateOptions on the Enforce side still sends v12 channel-type words (and defaults to
+// "text"), but v14 wants the numeric ChannelType. Map here rather than in the SDK - servers run
+// whatever mod build they have, so the fix has to work for the old wire too.
+const LEGACY_CHANNEL_TYPES = {
+    text: ChannelType.GuildText,
+    voice: ChannelType.GuildVoice,
+    category: ChannelType.GuildCategory,
+    news: ChannelType.GuildAnnouncement,
+    announcement: ChannelType.GuildAnnouncement,
+    stage: ChannelType.GuildStageVoice,
+    forum: ChannelType.GuildForum
+};
+
 async function CreateChannel(req, res) {
     let RawData = req.body;
     try {
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        let options = RawData.Options;
-        let channel = await guild.channels.create(RawData.Name, options);
+        let options = RawData.Options || {};
+        let type = typeof options.type === "string"
+            ? (LEGACY_CHANNEL_TYPES[options.type.toLowerCase()] ?? ChannelType.GuildText)
+            : options.type;
+        // discord.js v14 takes a single options object; the old (name, options) form
+        // destructures a string and creates a channel with no name (API 400).
+        let channel = await guild.channels.create({ ...options, name: RawData.Name, type });
         let id = channel.id;
 
         res.status(200);
@@ -121,13 +163,19 @@ async function SendMessageChannel(req, res) {
             try {
                 if (!cid) throw new Error("Channel ID is not defined");
                 let channel = guild.channels.cache.get(cid);
-                let user = await guild.members.fetch(did);
-                if (channel && user) {
+                // Only the client path needs the member (for the perms check). did is "" for a
+                // server-auth call and for an unlinked player, and members.fetch("") hits the
+                // no-options branch -> a FULL guild member chunk fetch on every single request.
+                let user = did ? await guild.members.fetch(did) : null;
+                if (channel && (isServerAuth || user)) {
                     let perms = false;
                     if (isClientAuth) {
-                        perms =
-                            channel.permissionsFor(user).has("VIEW_CHANNEL") &&
-                            channel.permissionsFor(user).has("SEND_MESSAGES");
+                        // v14 removed the SCREAMING_SNAKE permission names - they throw
+                        // "Invalid bitfield flag or number". Use the exported flag bits.
+                        perms = channel.permissionsFor(user)?.has([
+                            PermissionFlagsBits.ViewChannel,
+                            PermissionFlagsBits.SendMessages
+                        ]) ?? false;
                     }
                     if (isServerAuth || (isClientAuth && perms)) {
                         let msg = await channel.send(message);
@@ -181,18 +229,27 @@ async function GetMessagesChannel(req, res) {
             if (RawData.After !== undefined && RawData.After !== "") { filter.after = RawData.After; }
             try {
                 let channel = guild.channels.cache.get(cid);
-                let user = await guild.members.fetch(did);
-                if (channel && user) {
+                // See SendMessageChannel: never members.fetch("") - that is a full guild chunk fetch.
+                let user = did ? await guild.members.fetch(did) : null;
+                if (channel && (isServerAuth || user)) {
                     let perms = false;
                     if (isClientAuth) {
-                        perms =
-                            channel.permissionsFor(user).has("VIEW_CHANNEL") &&
-                            channel.permissionsFor(user).has("SEND_MESSAGES") &&
-                            channel.permissionsFor(user).has("READ_MESSAGE_HISTORY");
+                        // v14 removed the SCREAMING_SNAKE permission names - they throw
+                        // "Invalid bitfield flag or number". Use the exported flag bits.
+                        perms = channel.permissionsFor(user)?.has([
+                            PermissionFlagsBits.ViewChannel,
+                            PermissionFlagsBits.SendMessages,
+                            PermissionFlagsBits.ReadMessageHistory
+                        ]) ?? false;
                     }
                     if (isServerAuth || (isClientAuth && perms)) {
-                        let messages = (await channel.messages.fetch(filter)).array();
-                        let msgs = await Promise.all(messages.map(ReMapMessage));
+                        // Perms are already checked per-caller above; the cache only shares the fetched
+                        // messages, so one Discord read serves every player polling this channel/filter.
+                        let msgs = await cachedChannelMessages(cid, filter, async () => {
+                            // Collection#array() was removed in discord.js v13.
+                            let messages = [...(await channel.messages.fetch(filter)).values()];
+                            return await Promise.all(messages.map(ReMapMessage));
+                        });
                         res.status(200);
                         res.json({ Status: "Success", Error: "", Messages: msgs });
                     } else {
@@ -236,7 +293,9 @@ async function InviteChannel(req, res) {
             let channel = guild.channels.cache.get(id);
             if (channel) {
                 // Check if channel supports invites (text, voice, etc.)
-                if (channel.isText() || channel.isVoice()) {
+                // discord.js v14 renamed isText()/isVoice() -> isTextBased()/isVoiceBased();
+                // the old names throw "is not a function", which broke every invite.
+                if (channel.isTextBased() || channel.isVoiceBased()) {
                     const invite = await channel.createInvite({
                         maxAge: options.maxAge || 86400, // 24 hours by default
                         maxUses: options.maxUses || 0,      // unlimited uses by default
@@ -273,4 +332,4 @@ async function InviteChannel(req, res) {
     }
 }
 
-module.exports = { CreateChannel, DeleteChannel, EditChannel, SendMessageChannel, GetMessagesChannel, InviteChannel };
+module.exports = { CreateChannel, DeleteChannel, EditChannel, SendMessageChannel, GetMessagesChannel, InviteChannel, cachedChannelMessages };

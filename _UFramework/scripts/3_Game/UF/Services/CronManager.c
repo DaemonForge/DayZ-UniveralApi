@@ -249,6 +249,60 @@ class UCronManager extends Managed {
 	}
 	
 	/**
+	 * RemoveAllWeak
+	 *
+	 * Purges every cron job that is NOT backed by a live Managed target. Non-Managed targets
+	 * (e.g. the client MissionGameplay, or any mission-scoped non-Managed manager) are stored
+	 * in the plain m_objWeak pointer, which Enforce does NOT auto-null on delete. If such an
+	 * owner is freed without calling Remove(), the entry dangles: the freed pointer is non-null
+	 * garbage, so the if(obj) guard in checkAndRun passes and CallByName (line 131) dereferences
+	 * freed memory -> client hard crash on logout / server transfer / alt-tab.
+	 *
+	 * Weak targets are always session/mission scoped, so the framework calls this on every
+	 * mission finish (see modded MissionBase.OnMissionFinish) as a single catch-all - no matter
+	 * which mission layer or third-party mod registered the job, no non-Managed weak pointer
+	 * survives teardown. Live Managed singletons/entities keep m_objManaged set and are untouched;
+	 * already-dead Managed entries (auto-nulled) are also swept here, which is harmless.
+	 */
+	void RemoveAllWeak(){
+		if (!m_CronFunctions) return;
+		if (m_CronFunctions.Count() < 1) return;
+		// Collect first, then remove (avoid modifying the array during iteration)
+		array<UCronFunction> toRemove = new array<UCronFunction>;
+		foreach(UCronFunction cronFunc : m_CronFunctions){
+			if (cronFunc && !cronFunc.HasManagedTarget()) toRemove.Insert(cronFunc);
+		}
+		foreach(UCronFunction removeFunc : toRemove){
+			UFLog.Info("[Cron] RemoveAllWeak purging session-scoped job: " + removeFunc.GetFuncName());
+			RemoveByFunc(removeFunc);
+		}
+	}
+
+	/**
+	 * RemoveByTarget
+	 *
+	 * Removes EVERY cron job registered against a target object, regardless of function name.
+	 * This is the one call a target should make from its destructor / EEDelete so its jobs can
+	 * never outlive it - more robust than a hand-kept Remove(this,"fn") per job, which silently
+	 * rots the moment someone adds a new runXxx and forgets the matching Remove. Non-Managed
+	 * targets (held in the dangle-prone m_objWeak, which Enforce never auto-nulls) MUST do this
+	 * before they are freed, or the next tick faults on freed memory; Managed targets are already
+	 * auto-cleaned, so calling it for them is a harmless no-op.
+	 */
+	void RemoveByTarget(Class obj){
+		if (!obj || !m_CronFunctions) return;
+		// Collect first, then remove (never modify the array during iteration).
+		array<UCronFunction> toRemove = new array<UCronFunction>;
+		foreach(UCronFunction cronFunc : m_CronFunctions){
+			if (cronFunc && cronFunc.HasTarget(obj)) toRemove.Insert(cronFunc);
+		}
+		foreach(UCronFunction removeFunc : toRemove){
+			UFLog.Debug("[Cron] RemoveByTarget purging job: " + removeFunc.GetFuncName());
+			RemoveByFunc(removeFunc);
+		}
+	}
+
+	/**
 	 * RemoveNull
 	 *
 	 * Iterates over the cron functions and removes any that no longer have a valid target object.
@@ -514,6 +568,28 @@ class UCronFunction extends Managed {
 	bool isValid(){
 		if (!Target()) return false;
 		return true;
+	}
+
+	/**
+	 * HasManagedTarget
+	 *
+	 * True only when this job is backed by a Managed target (m_objManaged), whose weak ref the
+	 * engine auto-nulls on destruction. Non-Managed targets are held in the plain m_objWeak
+	 * pointer, which Enforce never auto-nulls and can therefore dangle. UCronManager.RemoveAllWeak()
+	 * uses this to purge every non-Managed (dangle-capable) job on mission teardown.
+	 */
+	bool HasManagedTarget(){
+		return (m_objManaged != NULL);
+	}
+
+	/**
+	 * HasTarget
+	 *
+	 * True when this job's live target is obj (whichever storage slot holds it). Used by
+	 * UCronManager.RemoveByTarget to purge every job an object owns from that object's destructor.
+	 */
+	bool HasTarget(Class obj){
+		return (Target() == obj);
 	}
 	
 	/**

@@ -37,11 +37,12 @@
  *   - id: The unique identifier of the message.
  *   - AuthorId: The Discord ID of the author.
  *   - AuthorGUID: The GUID from the database if the player is linked.
+ *   - AuthorName: The author's display name (server nickname, else global/user name).
  *   - Content: The text content of the message.
  *   - ChannelId: The channel identifier for the message.
  *   - RepliedTo: The message ID that this message replies to, if applicable.
  *   - Embed: A UDiscordEmbed object containing embed details (if present).
- *   - TimeStamp: An integer representing the timestamp when the message was created.
+ *   - TimeStamp: Unix timestamp in SECONDS for when the message was created.
  * 
  * Methods:
  *   - ToJson(): Serializes the UDiscordMessage instance to a JSON string using UJSONHandler.
@@ -158,11 +159,12 @@ class UDiscordMessage extends UFObject_Base {
 	string id; //Message Id
 	string AuthorId; // Discord ID of the player
 	string AuthorGUID; // if player has discord connected in database this will be there GUID
+	string AuthorName; // Display name of the author: server nickname, else global/user name. For a webhook post this is the webhook's per-message name
 	string Content; // Text content of the message
 	string ChannelId; //Channel id for the message
 	string RepliedTo; //Message id of the message if this message is a reply
 	autoptr UDiscordEmbed Embed; //If the message has an Embed this will be the embed object
-	int TimeStamp; //Time stamp of the message
+	int TimeStamp; //Unix timestamp in SECONDS. Must NOT be milliseconds - that overflows this 32-bit int
 	
 	override string ToJson(){
 		string jsonString = UJSONHandler<UDiscordMessage>.ToString(this);

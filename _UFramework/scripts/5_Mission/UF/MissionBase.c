@@ -35,11 +35,32 @@ modded class MissionBase extends MissionBaseWorld
 	override void UFrameworkReady(){
 		super.UFrameworkReady();
 			UFLog.Info("MissionBase UFrameworkReady");
-		//A Safe Place to start pulling datadown from the WebServer 
+		//A Safe Place to start pulling datadown from the WebServer
 		//(This will be called on init for the server, and after should be after the AuthToken Is received)
-		
+
 		//Don't forget to Super As
 		//super.UFrameworkReady();
-		
+
+	}
+
+	/**
+	 * Safety net against the UCronManager use-after-free crash.
+	 *
+	 * Cron stores non-Managed targets (the client MissionGameplay and any mission-scoped
+	 * non-Managed manager) as a plain weak pointer that Enforce does NOT auto-null. If such a
+	 * target is freed without Cron().Remove(), the entry dangles and the next cron tick faults
+	 * at cronmanager.c CallByName -> client crash on logout / server transfer / alt-tab.
+	 *
+	 * Every mission teardown routes through here (each subclass OnMissionFinish calls super),
+	 * and `this` is still alive at this point, so purging all weak-target jobs now guarantees
+	 * no session-scoped weak pointer survives into the post-free ticks - for every current and
+	 * future registrant, without each mission layer having to remember its own Remove(). All
+	 * server-side cron targets are Managed, so on the server this is a harmless no-op.
+	 */
+	override void OnMissionFinish(){
+		super.OnMissionFinish();
+		if (UF() && UF().Cron()){
+			UF().Cron().RemoveAllWeak();
+		}
 	}
 }

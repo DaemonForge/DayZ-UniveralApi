@@ -459,10 +459,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   function makeAuthToken() {
-    let result = '';
     const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.!~';
-    for (let i = 0; i < 48; i++) {
-      result += characters.charAt(Math.floor(Math.random() * characters.length));
+    const n = characters.length;
+    // This token is the ServerAuth secret AND the JWT signing key, so it must come
+    // from a CSPRNG. Web Crypto (available in the renderer) + rejection sampling to
+    // avoid the modulo bias a plain % n would introduce. Never Math.random() here.
+    const cutoff = Math.floor(65536 / n) * n;
+    let result = '';
+    const buf = new Uint16Array(1);
+    while (result.length < 48) {
+      window.crypto.getRandomValues(buf);
+      if (buf[0] < cutoff) {
+        result += characters.charAt(buf[0] % n);
+      }
     }
     return result;
   }

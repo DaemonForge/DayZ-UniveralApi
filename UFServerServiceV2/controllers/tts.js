@@ -8,9 +8,15 @@ const os = require('os');
 const { spawn } = require('child_process');
 const { createClient } = require('../aiClient');
 const AudioModel = require('../models/tts');
-const { createLogger, ensureDirExsist } = require('../utils');
+const { createLogger, ensureDirExsist, GenerateLimiter } = require('../utils');
 const { requirePlayerOrServerAuth } = require('../auth/utils');
 const logger = createLogger(global.logger, 'TTS');
+
+// Rate-limit the expensive /Generate route ONLY (paid OpenAI TTS + an ffmpeg
+// encode per request). Deliberately NOT router.use(): that would also throttle
+// the /Status and /Download poll routes that a busy server hits repeatedly from
+// one shared IP, starving legitimate polling.
+const ttsGenerateLimiter = GenerateLimiter(global.config.RequestLimitTTS || 15, 10);
 
 // Conditionally load Electron app module (only available in Electron environment)
 let electronApp = null;
@@ -225,7 +231,7 @@ function normalizeVisualMode(input) {
     }
   This endpoint creates a new audio job (via AudioModel.createJob) and starts asynchronous processing.
 */
-router.post('/Generate/:VoiceID', requirePlayerOrServerAuth, async (req, res) => {
+router.post('/Generate/:VoiceID', ttsGenerateLimiter, requirePlayerOrServerAuth, async (req, res) => {
   try {
     const { VoiceID } = req.params;
 

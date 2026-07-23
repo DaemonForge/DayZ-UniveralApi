@@ -29,13 +29,19 @@ async function getCollection() {
  * @param {string} GUID - The player's GUID.
  * @returns {Promise<Object|null>} - The player document, or null if not found.
  */
-async function getPlayer(GUID) {
+async function getPlayer(GUID, throwOnError = false) {
     const collection = await getCollection();
     try {
         const player = await collection.findOne({ GUID });
         return player;
     } catch (err) {
         logger.error(`Error in getPlayer: ${err.message}. GUID: ${GUID}`, { error: err, stack: err.stack });
+        // Default: swallow to null (a missing player and a DB blip look the same
+        // to callers that only need best-effort data). Callers that MUST tell a
+        // transient DB failure apart from a genuinely absent player opt in with
+        // throwOnError - e.g. Discord GetUserAndRoles, where a false "not found"
+        // makes the game client wipe its cached profile and re-prompt.
+        if (throwOnError) throw err;
         return null;
     }
 }
@@ -46,8 +52,8 @@ async function getPlayer(GUID) {
  * @param {string} mod - The name of the mod data to retrieve.
  * @returns {Promise<Object|null>} - The mod-specific data for the player, or null if not found.
  */
-async function getPlayerModData(GUID, mod, keyOverride) {
-    const player = await getPlayer(GUID);
+async function getPlayerModData(GUID, mod, keyOverride, throwOnError = false) {
+    const player = await getPlayer(GUID, throwOnError);
     try {
         if (player) {
             // Resolve the stored value at `key`, which may be a dotted path.

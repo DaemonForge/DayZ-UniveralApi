@@ -38,7 +38,17 @@ modded class MissionGameplay extends MissionBase
 		UFLog.Info("MissionGameplay OnMissionStart");
 		super.OnMissionStart();
 		m_UF_Initialized = false;
-		
+		// Per-mission UF init gate: cleared so a server hop / soft reconnect
+		// re-runs the status check + Discord fetch and re-fires UFrameworkReady.
+		// (The mission is recreated per mission, but reset explicitly to match
+		// m_UF_Initialized and stay correct if the engine ever reuses the instance.)
+		m_UFSessionInitDispatched = false;
+
+		// Clear the previous session's auth-request cooldowns on the 3_Game
+		// singleton so this connection can request its token without being
+		// rate-limited by the old session's stamps.
+		UF().ResetSessionInit();
+
 		// Request initial token
 		UFLog.Debug("[Auth] Sending initial auth token request");
 		UF().RequestAuthToken(m_UFFirstRequest);
@@ -53,6 +63,10 @@ modded class MissionGameplay extends MissionBase
 		
 		// DEBUG: Log token status every 60 seconds to watch token age
 		UF().Cron().runEndless(60, this, "LogTokenStatus", NULL);
+
+		// Refresh the cached Discord profile every 30 min so role changes
+		// show up without a relog
+		UF().Cron().runEndless(1800, this, "RefreshDiscordProfile", NULL);
 		
 		// Aggressive startup retry: Check at 5s, 15s, 30s, 60s if no token received
 		// Initial connection can have packet loss or timing issues with server
@@ -75,9 +89,11 @@ modded class MissionGameplay extends MissionBase
 	override void OnMissionFinish(){
 		UFLog.Info("MissionGameplay OnMissionFinish");
 		super.OnMissionFinish();
-		UF().Cron().Remove(this, "RequestNewAuthToken");
-		UF().Cron().Remove(this, "LogTokenStatus");
-		UF().Cron().Remove(this, "ReCheckDiscord");
+		// Remove ALL cron jobs this mission registered in one call (RequestNewAuthToken,
+		// LogTokenStatus, RefreshDiscordProfile, ReCheckDiscord, and anything added later) so a
+		// new job can never be left ticking on this freed non-Managed mission. super's
+		// RemoveAllWeak() is the broad net; this is the precise, self-documenting cleanup.
+		UF().Cron().RemoveByTarget(this);
 		// Cancel pending startup auth retries: they were scheduled on the SYSTEM queue (which
 		// survives mission teardown) and would otherwise fire StartupAuthRetry on this freed
 		// mission instance after a disconnect within the first 60s.
@@ -183,12 +199,24 @@ modded class MissionGameplay extends MissionBase
 	void StartupAuthRetry(){
 		if (!g_Game.IsServer()){
 			m_StartupAuthRetries++;
-			
-			if (UF().HasValidAuth()){
-				UFLog.Debug("[Auth] StartupAuthRetry #" + m_StartupAuthRetries + " - Token is valid, no retry needed. Suffix: ..." + UF().GetTokenSuffix());
+
+			// Already initialized this mission - nothing to do.
+			if (UFSessionInitDispatched()){
+				UFLog.Debug("[Auth] StartupAuthRetry #" + m_StartupAuthRetries + " - init already dispatched this mission, no retry needed");
 				return;
 			}
-			
+
+			// A valid token is already cached but init hasn't run for THIS mission
+			// (e.g. the token arrived during the connect phase, before this mission
+			// existed, so UFramework's per-token notify hit the previous mission).
+			// Run the init directly, now with the current server context.
+			if (UF().HasValidAuth()){
+				UFLog.Debug("[Auth] StartupAuthRetry #" + m_StartupAuthRetries + " - token present but init not dispatched, running init now");
+				RunUFSessionInit();
+				return;
+			}
+
+			// No token yet - request one; its arrival re-runs RunUFSessionInit.
 			UFLog.Debug("[Auth] StartupAuthRetry #" + m_StartupAuthRetries + " - No valid token, requesting...");
 			UF().RequestAuthToken(true);
 		}
@@ -270,6 +298,28 @@ modded class MissionGameplay extends MissionBase
 	void ReCheckDiscord(){
 		if (GetDayZGame().DiscordUser()) return;
 		UF().ds().GetUser(GetDayZGame().GetSteamId(), GetDayZGame(), "CBCacheDiscordInfo");
+	}
+
+	/**
+	 * CRON job - refreshes the cached Discord profile every 30 minutes so
+	 * role/name/avatar changes are picked up without a relog.
+	 *
+	 * @note Only refreshes already-linked players; unlinked players are handled
+	 *       by the CTRL+L ReCheckDiscord flow so the connect prompt isn't
+	 *       re-shown every 30 minutes
+	 */
+	void RefreshDiscordProfile(){
+		if (g_Game.IsServer()) return;
+		if (!UF().IsDiscordEnabled()) return;
+		// Poll while we believe - or recently believed - the player is linked:
+		// DiscordUser() covers the normal case; a set widget with a cleared cache
+		// means a NOTSETUP response wiped it (unlink or transient DB blip), and
+		// continuing to poll self-heals the blip and picks up a relink. A player
+		// who was never linked this session matches neither, so the connect
+		// prompt is never re-polled/re-shown
+		if (GetDayZGame().DiscordUser() || (GetDiscordLoggedInWidget() && GetDiscordLoggedInWidget().IsSet())){
+			UF().ds().GetUser(GetDayZGame().GetSteamId(), GetDayZGame(), "CBCacheDiscordInfo");
+		}
 	}
 	
 }

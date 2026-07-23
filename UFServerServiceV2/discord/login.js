@@ -1,7 +1,7 @@
 const { MongoClient } = require("mongodb");
 const {readFileSync, writeFileSync, existsSync, mkdirSync} = require('fs');
 
-const {createLogger, NormalizeToGUID} = require('../utils');
+const {createLogger, NormalizeToGUID, getClientIp} = require('../utils');
 const {createHash} = require('crypto');
 const {GetDiscordObj} = require('./dsUtils');
 const logger = createLogger(global.logger, 'discord');
@@ -53,7 +53,10 @@ async function RenderLogin(req, res){
     }
     let GUID = NormalizeToGUID(id);
     let userObj = await GetDiscordObj(GUID);
-    let ip = req.headers['cf-connecting-ip'] ||  req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+    // Only trust cf-connecting-ip / x-forwarded-for when TrustProxyHeaders is set;
+    // otherwise a client could spoof X-Forwarded-For to bypass the geo/anti-VPN
+    // sign-up gate below. Same policy as rate-limiting and the other discord IP reads.
+    let ip = getClientIp(req);
     // Block re-linking when the Steam ID already has a Discord connected and the
     // operator has not enabled re-registration. The original condition
     // `(AllowToReRegister !== true) === false` reduces to `AllowToReRegister === true`,

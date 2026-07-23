@@ -29,13 +29,25 @@ modded class DayZGame extends CGame
 		if (IsClient() && status == UF_SUCCESS){
 			if (Class.CastTo(m_discordUser, data)){
 				UFLog.Info("[Discord] Discord is set up and cached " + m_discordUser.GlobalName);
+				// Allow one widget retry per fetch - the flag persists across
+				// missions and refreshes, so re-arm it for this cycle
+				m_UpdateDiscordWidgetShouldRetry = true;
 				UF().ds().DownloadAvatar(GetDayZGame().GetSteamId()); //will use auth key to get the GUID
 				g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.UpdateDiscordLoggedInWidget, 1500, false);
 			}
 		}
-		if (IsClient() && status == UF_NOTSETUP && UFConfig().PromptDiscordOnConnect >= 1){
-			UFLog.Debug("[Discord] Prompt on connect configured and no Discord info found");
-			GetDiscordLoggedInWidget().ShowAvatar();
+		if (IsClient() && status == UF_NOTSETUP){
+			// The service says this player is not linked - drop any stale cache
+			// (it survives soft disconnects/server hops and would otherwise keep
+			// the 30-min refresh polling and mods reading dead roles)
+			m_discordUser = null;
+			// Prompt only a widget that never showed profile data: at connect this
+			// is the normal link prompt; mid-session (30-min refresh after an
+			// unlink) it must not un-hide a widget the player toggled off
+			if (UFConfig().PromptDiscordOnConnect >= 1 && GetDiscordLoggedInWidget() && !GetDiscordLoggedInWidget().IsSet()){
+				UFLog.Debug("[Discord] Prompt on connect configured and no Discord info found");
+				GetDiscordLoggedInWidget().ShowAvatar();
+			}
 		}
 	}
 	
@@ -43,12 +55,16 @@ modded class DayZGame extends CGame
 	protected void UpdateDiscordLoggedInWidget(){
 		UFLog.Debug("[Discord] UpdateDiscordLoggedInWidget");
 		if (m_discordUser && GetDiscordLoggedInWidget()){
-			if (FileExist("$saves:discordme.edds")){
+			// Only force visibility on this widget instance's first data load.
+			// The 30-min profile refresh lands here too, and must not un-hide
+			// a widget the player toggled off with CTRL+L
+			if (!GetDiscordLoggedInWidget().IsSet()){
 				GetDiscordLoggedInWidget().ShowAvatar();
+			}
+			if (FileExist("$saves:discordme.edds")){
 				GetDiscordLoggedInWidget().UpdateData(m_discordUser.GlobalName, "$saves:discordme.edds");
 				m_UpdateDiscordWidgetShouldRetry = false;
 			} else {
-				GetDiscordLoggedInWidget().ShowAvatar();
 				GetDiscordLoggedInWidget().UpdateData(m_discordUser.GlobalName, "_UFramework/images/discord.edds");
 				if (m_UpdateDiscordWidgetShouldRetry){
 					g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.UpdateDiscordLoggedInWidget, 3500, false);

@@ -262,6 +262,42 @@ async function readMessages(Mod, Queue, effectiveTime, sortOrder, limit) {
   }
 }
 
+// Atomically advance the player's read pointer from the position we observed
+// (`status`) to `newest` via a compare-and-swap on the unique
+// {Mod,Queue,playerGuid} doc. Returns true iff THIS caller won the transition;
+// losers deliver no messages, so a batch is handed out exactly once. This is what
+// stops two concurrent/overlapping /Messages/Read calls from both returning (and
+// the game double-processing, e.g. double-granting) the same unread batch.
+async function advanceReadPointer(playerStatus, key, status, newest) {
+  const set = { lastRead: newest.createdAt, lastReadId: newest._id };
+  if (!status) {
+    // No pointer doc existed when we read: first read. The unique index means a
+    // concurrent first-reader that inserted first makes this throw dup-key
+    // (11000) -> we lost the race and deliver nothing.
+    try {
+      await playerStatus.insertOne({ ...key, ...set });
+      return true;
+    } catch (err) {
+      if (err && err.code === 11000) return false;
+      throw err;
+    }
+  }
+  // Doc existed: advance only if the stored pointer is STILL exactly what we
+  // observed (compare-and-swap). Absent fields on legacy docs are matched with
+  // {$exists:false} / null so the CAS still works on pre-existing data.
+  const casFilter = {
+    ...key,
+    lastRead: (status.lastRead !== undefined && status.lastRead !== null)
+      ? status.lastRead
+      : { $exists: false },
+    lastReadId: (status.lastReadId !== undefined && status.lastReadId !== null)
+      ? status.lastReadId
+      : null
+  };
+  const res = await playerStatus.updateOne(casFilter, { $set: set });
+  return res.matchedCount === 1;
+}
+
 /**
  * Reads messages and atomically updates the player's pointer in a single operation.
  * This prevents race conditions where multiple reads could return the same messages.
@@ -309,11 +345,14 @@ async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sor
     const newest = msgs[msgs.length - 1];
     const newestMessageTime = newest.createdAt;
 
-    await playerStatus.updateOne(
-      { Mod, Queue, playerGuid },
-      { $set: { lastRead: newestMessageTime, lastReadId: newest._id } },
-      { upsert: true }
-    );
+    const key = { Mod, Queue, playerGuid };
+    const won = await advanceReadPointer(playerStatus, key, status, newest);
+    if (!won) {
+      // A concurrent/overlapping read already advanced past this batch and
+      // delivered it. Deliver nothing so it isn't processed (rewarded) twice.
+      logger.debug(`readMessagesAndUpdatePointer: lost pointer CAS for ${playerGuid}; returning empty`);
+      return { messages: [], newPointer: null };
+    }
 
     logger.debug(`readMessagesAndUpdatePointer: Read ${msgs.length} messages and updated pointer to ${newestMessageTime} for ${playerGuid}`);
 
@@ -372,16 +411,17 @@ async function readLatestMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetA
 
     // The newest message is at index 0 (since sorted descending)
     const newestMessage = latestMsgs[0];
+
+    // Compare-and-swap the pointer so two concurrent reads don't both deliver the
+    // same latest batch; the loser delivers nothing.
+    const key = { Mod, Queue, playerGuid };
+    const won = await advanceReadPointer(playerStatus, key, status, newestMessage);
+    if (!won) {
+      logger.debug(`readLatestMessagesAndUpdatePointer: lost pointer CAS for ${playerGuid}; returning empty`);
+      return { messages: [], newPointer: null };
+    }
     const newestMessageTime = newestMessage.createdAt;
 
-    // Update the player's pointer to the newest message's compound cursor.
-    // This effectively marks all older messages as "read".
-    await playerStatus.updateOne(
-      { Mod, Queue, playerGuid },
-      { $set: { lastRead: newestMessageTime, lastReadId: newestMessage._id } },
-      { upsert: true }
-    );
-    
     // Reverse the array so messages are returned in chronological order (oldest of the N first)
     latestMsgs.reverse();
     

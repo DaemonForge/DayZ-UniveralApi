@@ -132,7 +132,11 @@ class UFCallback<Class T> extends UFCallbackBase {
 					UFLog.Err("[UFCallback] Dispatch FAILED cid=" + cid + " - function '" + Function + "' not found or signature mismatch on target instance");
 				}
 			} else {
-				UFLog.Err("[UFCallback] JSON parse failed cid=" + cid + " fn='" + Function + "' - forwarding UF_JSONERROR. Data: " + jsonData.Substring(0, Math.Min(200, jsonData.Length())));
+				// Handled, recoverable outcome: we forward UF_JSONERROR and the caller (e.g. HAB's
+				// CBLoadHaBGeneralConfig) runs its own retry/repair. Log LOUD at ERROR level but via
+				// Log() not Err() - Err() calls Error2(), which raises a Virtual Machine Exception and
+				// spams the crash log on every ~5s retry of a bad/legacy stored doc.
+				UFLog.Log("[UFCallback] JSON parse failed cid=" + cid + " fn='" + Function + "' - forwarding UF_JSONERROR. Data: " + jsonData.Substring(0, Math.Min(200, jsonData.Length())), LOG_ERROR);
 				g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, UF_JSONERROR, OID, NULL));
 			}
 		} else {

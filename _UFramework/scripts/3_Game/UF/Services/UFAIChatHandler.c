@@ -20,25 +20,41 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 	 */
 	void UAIChatHandler(string chatId, Class obj, string funcName, string jsonSchema = "")
 	{
-		UFLog.Debug("[UAIChatHandler<T>] Created with existing ChatId: " + chatId);
+		if (chatId != "") {
+			UFLog.Debug("[UAIChatHandler<T>] Created with existing ChatId: " + chatId);
+		}
 		m_ChatId = chatId;
 		m_JsonSchema = jsonSchema;
 		Class.CastTo(m_obj, obj);
 		m_funcName = funcName;
 	}
-	
+
 	/**
-	 * Constructor for creating a new chat with typed responses
+	 * Create a new chat session with typed responses.
+	 * Static factory instead of a second constructor: Enforce binds construction
+	 * calls to the first-declared constructor, so a same-named create-constructor
+	 * is unreachable (engine quirk - see dayz-modding-tool KB quirk #75).
 	 * @param systemMessage Initial system prompt for the AI
 	 * @param obj Instance to receive callbacks
-	 * @param funcName Function name to call on response 
+	 * @param funcName Function name to call on response
 	 * @param jsonSchema JSON schema for parsing responses (required)
 	 * @param model Optional AI model to use
 	 * @param maxHistory Optional maximum history to keep
 	 * @param allowedPlayers Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public)
 	 * @param mod Optional owning mod name, enables per-mod data purge on the server
+	 * @return Handler for the new chat; creation is async, messages sent before it completes are queued
 	 */
-	void UAIChatHandler(string systemMessage, Class obj, string funcName, string jsonSchema, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
+	static UAIChatHandler<T> CreateNew(string systemMessage, Class obj, string funcName, string jsonSchema, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
+	{
+		UAIChatHandler<T> handler = new UAIChatHandler<T>("", obj, funcName, jsonSchema);
+		handler.BeginCreate(systemMessage, jsonSchema, model, maxHistory, allowedPlayers, mod);
+		return handler;
+	}
+
+	/**
+	 * Kick off async chat creation on the server (used by CreateNew)
+	 */
+	protected void BeginCreate(string systemMessage, string jsonSchema, string model, int maxHistory, array<string> allowedPlayers, string mod)
 	{
 		UFLog.Debug("[UAIChatHandler<T>] Creating new chat session, Model: " + model + ", MaxHistory: " + maxHistory);
 
@@ -48,9 +64,6 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 		}
 
 		m_IsCreating = true;
-		m_JsonSchema = jsonSchema;
-		Class.CastTo(m_obj, obj);
-		m_funcName = funcName;
 
 		UFLog.Debug("[UAIChatHandler<T>] Calling Create endpoint, SchemaLen: " + jsonSchema.Length().ToString());
 		// Create the chat with JSON response format
@@ -207,14 +220,19 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 	 */
 	void UStringAIChatHandler(string chatId, Class obj, string funcName)
 	{
-		UFLog.Debug("[UStringAIChatHandler] Created with existing ChatId: " + chatId);
+		if (chatId != "") {
+			UFLog.Debug("[UStringAIChatHandler] Created with existing ChatId: " + chatId);
+		}
 		m_ChatId = chatId;
 		Class.CastTo(m_obj, obj);
 		m_funcName = funcName;
 	}
-	
+
 	/**
-	 * Constructor for creating a new chat with string responses
+	 * Create a new chat session with string responses.
+	 * Static factory instead of a second constructor: Enforce binds construction
+	 * calls to the first-declared constructor, so a same-named create-constructor
+	 * is unreachable (engine quirk - see dayz-modding-tool KB quirk #75).
 	 * @param systemMessage Initial system prompt for the AI
 	 * @param obj Instance to receive callbacks
 	 * @param funcName Function name to call on response
@@ -222,17 +240,28 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 	 * @param maxHistory Optional maximum history to keep
 	 * @param allowedPlayers Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public)
 	 * @param mod Optional owning mod name, enables per-mod data purge on the server
+	 * @return Handler for the new chat; creation is async, messages sent before it completes are queued
 	 */
-	void UStringAIChatHandler(string systemMessage, Class obj, string funcName, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
+	static UStringAIChatHandler CreateNew(string systemMessage, Class obj, string funcName, string model = "", int maxHistory = -1, array<string> allowedPlayers = NULL, string mod = "")
+	{
+		UStringAIChatHandler handler = new UStringAIChatHandler("", obj, funcName);
+		handler.BeginCreate(systemMessage, model, maxHistory, allowedPlayers, mod);
+		return handler;
+	}
+
+	/**
+	 * Kick off async chat creation on the server (used by CreateNew)
+	 */
+	protected void BeginCreate(string systemMessage, string model, int maxHistory, array<string> allowedPlayers, string mod)
 	{
 		UFLog.Debug("[UStringAIChatHandler] Creating new chat session, Model: " + model + ", MaxHistory: " + maxHistory);
 		m_IsCreating = true;
-		Class.CastTo(m_obj, obj);
-		m_funcName = funcName;
 
 		UFLog.Debug("[UStringAIChatHandler] Calling Create endpoint");
-		// Create the chat with string response format
-		m_LastCallId = UF().AI().Create(systemMessage, "string", "", model, maxHistory, new UFCallback<StatusObject>(this, "OnChatCreated"), "", allowedPlayers, mod);
+		// Create the chat with string response format.
+		// UFCallback<UAIChatCreateResponse>, not <StatusObject>: OnChatCreated reads
+		// response.ChatId, which a StatusObject deserialization would drop.
+		m_LastCallId = UF().AI().Create(systemMessage, "string", "", model, maxHistory, new UFCallback<UAIChatCreateResponse>(this, "OnChatCreated"), "", allowedPlayers, mod);
 		UFLog.Debug("[UStringAIChatHandler] Create request sent, CID: " + m_LastCallId);
 	}
 	
@@ -337,6 +366,11 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 			UFLog.Debug("[UStringAIChatHandler] Success - Calling user callback: " + m_funcName);
 		// Pass the status and message string to the callback
 			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(callId, ufStatus, m_ChatId, response.GetMessage() ));
+		} else {
+			// Non-success status (Error/Timeout/Invalid/NotFound/Wait) or missing response:
+			// still notify the caller with the computed ufStatus so it never hangs waiting
+			// for a callback. Mirrors the typed UAIChatHandler<T> handler's else branch.
+			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(callId, ufStatus, m_ChatId, ""));
 		}
 		// Process next message in queue
 		ProcessMessageQueue();
@@ -413,8 +447,14 @@ class UAIChatHandlerBase extends Managed
 			m_MessageQueue = new array<autoptr UAIChatQueuedMessage>;
 		}
 		
-		// If we're busy with another message, queue this one
-		if (m_PendingMessageId != "" || m_IsProcessingQueue || m_IsCreating) {
+		// If we're busy with another message, queue this one.
+		// NOTE: m_IsProcessingQueue is deliberately NOT part of this guard. It is set
+		// true by ProcessMessageQueue() around the synchronous dequeue-then-SendMessage;
+		// including it here re-queued the very message the drain was trying to send,
+		// deadlocking the queue and pinning IsBusy() forever. m_PendingMessageId and
+		// m_IsCreating (re-checked in ProcessMessageQueue before the send) are the real
+		// busy signals.
+		if (m_PendingMessageId != "" || m_IsCreating) {
 			UFLog.Debug("[UAIChatHandlerBase] Queuing message: " + message);
 			
 			// Create and add queued message object

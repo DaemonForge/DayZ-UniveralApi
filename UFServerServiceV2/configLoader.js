@@ -26,6 +26,8 @@ const BASE_DEFAULT_CONFIG = {
   RequestLimitTranslate: 200,
   RequestLimitLogger: 500,
   RequestLimitCrypto: 150,
+  RequestLimitTTS: 15,
+  RequestLimitImages: 30,
   RateLimitWhiteList: ["127.0.0.1"],
   TrustProxyHeaders: false,
   MaxBodySize: "32mb",
@@ -86,6 +88,25 @@ function ensureObject(value, fallback = {}) {
   return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : { ...fallback };
 }
 
+// Coerce a config value to boolean WITHOUT the Boolean() footgun: Boolean("false")
+// is true, so a quoted config boolean (hand-edit, or an env/templating layer that
+// stringifies) would silently flip a flag - dangerous for security gates like
+// AllowClientWrite / TrustProxyHeaders. Real booleans pass through unchanged.
+//
+// `dflt` is what an unspecified value (undefined/null/"") means. It exists so the
+// default-TRUE flags (CreateIndexes/LogToFile/CheckForNewVersion/Tunnel.autoStart)
+// can share this helper instead of the `x !== false` idiom, which had the same
+// string-"false" bug: `"false" !== false` is true, so a quoted false kept them ON.
+// Passing dflt keeps their "absent means enabled" contract intact.
+function toBool(v, dflt = false) {
+  if (v === undefined || v === null || v === '') return dflt;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  }
+  return Boolean(v);
+}
+
 function collectValidHostnames(primary, extras = []) {
   const values = [];
   const seen = new Set();
@@ -133,10 +154,10 @@ function normalizeConfig(raw, { ensureAuthToken = false } = {}) {
   result.DB = result.DB || BASE_DEFAULT_CONFIG.DB;
   result.IP = result.IP || BASE_DEFAULT_CONFIG.IP;
   result.Port = Number(result.Port) || BASE_DEFAULT_CONFIG.Port;
-  result.AllowClientWrite = Boolean(result.AllowClientWrite);
-  result.CreateIndexes = result.CreateIndexes !== false;
-  result.LogToFile = result.LogToFile !== false;
-  result.CheckForNewVersion = result.CheckForNewVersion !== false;
+  result.AllowClientWrite = toBool(result.AllowClientWrite);
+  result.CreateIndexes = toBool(result.CreateIndexes, true);
+  result.LogToFile = toBool(result.LogToFile, true);
+  result.CheckForNewVersion = toBool(result.CheckForNewVersion, true);
 
   result.RequestLimit = Number(result.RequestLimit) || BASE_DEFAULT_CONFIG.RequestLimit;
   result.RequestLimitQuery = Number(result.RequestLimitQuery) || BASE_DEFAULT_CONFIG.RequestLimitQuery;
@@ -145,9 +166,11 @@ function normalizeConfig(raw, { ensureAuthToken = false } = {}) {
   result.RequestLimitTranslate = Number(result.RequestLimitTranslate) || BASE_DEFAULT_CONFIG.RequestLimitTranslate;
   result.RequestLimitLogger = Number(result.RequestLimitLogger) || BASE_DEFAULT_CONFIG.RequestLimitLogger;
   result.RequestLimitCrypto = Number(result.RequestLimitCrypto) || BASE_DEFAULT_CONFIG.RequestLimitCrypto;
+  result.RequestLimitTTS = Number(result.RequestLimitTTS) || BASE_DEFAULT_CONFIG.RequestLimitTTS;
+  result.RequestLimitImages = Number(result.RequestLimitImages) || BASE_DEFAULT_CONFIG.RequestLimitImages;
 
   result.RateLimitWhiteList = ensureArray(result.RateLimitWhiteList, BASE_DEFAULT_CONFIG.RateLimitWhiteList).map(String);
-  result.TrustProxyHeaders = Boolean(result.TrustProxyHeaders);
+  result.TrustProxyHeaders = toBool(result.TrustProxyHeaders);
   result.MaxBodySize = (typeof result.MaxBodySize === 'string' && result.MaxBodySize.trim())
     ? result.MaxBodySize.trim()
     : BASE_DEFAULT_CONFIG.MaxBodySize;
@@ -192,14 +215,14 @@ function normalizeConfig(raw, { ensureAuthToken = false } = {}) {
     ...BASE_DEFAULT_CONFIG.Proxy,
     ...ensureObject(result.Proxy)
   };
-  result.Proxy.autoRenew = Boolean(result.Proxy.autoRenew);
+  result.Proxy.autoRenew = toBool(result.Proxy.autoRenew);
 
   result.Tunnel = {
     ...BASE_DEFAULT_CONFIG.Tunnel,
     ...ensureObject(result.Tunnel)
   };
-  result.Tunnel.enabled = Boolean(result.Tunnel.enabled);
-  result.Tunnel.autoStart = result.Tunnel.autoStart !== false;
+  result.Tunnel.enabled = toBool(result.Tunnel.enabled);
+  result.Tunnel.autoStart = toBool(result.Tunnel.autoStart, true);
 
   return result;
 }

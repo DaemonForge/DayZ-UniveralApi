@@ -64,7 +64,9 @@ async function runSave(req, res) {
       if (newData !== null) {
         res.status(200).json(rawData);
       } else {
-        res.status(200).json(rawData);
+        // Creation failed - report it (500, matching the catch block below and
+        // runGet) instead of echoing the payload back as a successful save.
+        res.status(500).json(rawData);
       }
     } else {
       // Update each key in the rawData object.
@@ -80,7 +82,9 @@ async function runSave(req, res) {
       if (success) {
         res.status(200).json(rawData);
       } else {
-        res.status(200).json(rawData);
+        // At least one field update failed - surface it so the mod can detect
+        // the data loss instead of receiving its own payload as confirmation.
+        res.status(500).json(rawData);
       }
     }
   } catch (error) {

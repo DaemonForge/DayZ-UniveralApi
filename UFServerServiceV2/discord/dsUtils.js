@@ -85,9 +85,18 @@ function GetClientID(req){
 
 async function ReMapMessage(obj) {
     let guid = await GetGUIDFromDiscordId(obj.author.id);
-    let RepliedTo = obj?.reference?.messageID || "";
-    return {id: obj.id, AuthorId: obj.author.id, AuthorGUID: guid, RepliedTo: RepliedTo, Embed: obj.embeds[0], Content: obj.content, ChannelId: obj.channel.id, TimeStamp: obj.createdTimestamp}
-    
+    // messageId, not messageID - v14 renamed it, so the old key silently made every reply look
+    // like a top-level message.
+    let RepliedTo = obj?.reference?.messageId || "";
+    // AuthorName: server nickname first, then global/user name. For a WEBHOOK message member is
+    // null and author.username is the webhook's per-message name, which is how a relayed in-game
+    // message keeps its original author when it is read back out of the channel.
+    let AuthorName = obj?.member?.displayName || obj?.author?.globalName || obj?.author?.username || "";
+    // SECONDS, not milliseconds: the Enforce side parses this into a 32-bit int and a ms epoch
+    // (~1.75e12) overflows it.
+    let TimeStamp = Math.floor(obj.createdTimestamp / 1000);
+    return {id: obj.id, AuthorId: obj.author.id, AuthorGUID: guid, AuthorName: AuthorName, RepliedTo: RepliedTo, Embed: obj.embeds[0], Content: obj.content, ChannelId: obj.channel.id, TimeStamp: TimeStamp}
+
 }
 
 module.exports = {GetGUIDFromDiscordId,GetDiscordObj,RefreshDiscordAvatar,GetClientID,ReMapMessage}  //Exporting the functions to be used in other files

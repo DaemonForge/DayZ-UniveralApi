@@ -490,7 +490,7 @@ string schema = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"str
 
 // Parameters: systemMessage, callbackTarget, callbackFunc, jsonSchema, model, maxHistory
 // NOTE: The callback is for MESSAGE responses, not creation!
-autoptr UAIChatHandler<MyResponse> handler = new UAIChatHandler<MyResponse>("You are an AI that returns JSON.", this, "OnTypedMessage", schema, "gpt-4o-mini", 25);
+autoptr UAIChatHandler<MyResponse> handler = UAIChatHandler<MyResponse>.CreateNew("You are an AI that returns JSON.", this, "OnTypedMessage", schema, "gpt-4o-mini", 25);
 
 // IMPORTANT: To get ChatId for sending to clients, use NotifyOnCreated
 handler.NotifyOnCreated("OnChatCreated");
@@ -505,7 +505,7 @@ void OnChatCreated(int cid, int status, string chatId, bool success) {
 autoptr UAIChatHandler<MyResponse> clientHandler = new UAIChatHandler<MyResponse>(chatIdFromServer, this, "OnTypedMessage", schema);
 ```
 
-> **Note:** Like `UStringAIChatHandler`, the constructor callback is for message responses. Use `NotifyOnCreated()` if you need to know when the chat is created.
+> **Note:** Like `UStringAIChatHandler`, the callback passed to `CreateNew()` / the attach constructor is for message responses. Use `NotifyOnCreated()` if you need to know when the chat is created. Creation is a static factory because Enforce binds construction calls to the first-declared constructor, so a second same-named create-constructor could never be dispatched to.
 
 ## Tags
 `ai`, `typed`, `json-schema`, `structured`, `agents`, `reference`, `examples`, `doc-usage`, `modder`

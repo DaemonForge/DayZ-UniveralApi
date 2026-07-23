@@ -1,7 +1,7 @@
 const { MongoClient } = require("mongodb");
 const { writeFileSync, mkdirSync, existsSync } = require('fs');
 const ConfigPath = "config.json";
-const { createHash } = require('crypto');
+const { createHash, randomInt } = require('crypto');
 const RateLimit = require('express-rate-limit');
 const path = require('path');
 
@@ -105,7 +105,10 @@ function makeAuthToken() {
   let characters       = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.!~';
   let charactersLength = characters.length;
   for ( let i = 0; i < 48; i++ ) {
-    result += characters.charAt(Math.floor(Math.random() * charactersLength));
+    // CSPRNG: this token is the ServerAuth secret AND the JWT HMAC signing key
+    // (auth/utils.js GetSigningAuth). randomInt gives a uniform, unpredictable
+    // index with no modulo bias - never use Math.random() for a secret.
+    result += characters.charAt(randomInt(charactersLength));
   }
   return result;
 }
@@ -249,7 +252,10 @@ async function InstallIndexes() {
     let ocollection = db.collection("Objects");
     await ensureUniqueIndex(ocollection, { ObjectId: 1, Mod: 1 }, "Objects.{ObjectId,Mod}");
     let gcollection = db.collection("Globals");
-    const gresult = await gcollection.createIndex({ Mod: 1 });
+    // Unique so concurrent first-saves for a new mod can't create duplicate
+    // Global docs (the Save path is check-then-insert). Degrades to a non-unique
+    // index on legacy DBs that already contain dupes (see ensureUniqueIndex).
+    await ensureUniqueIndex(gcollection, { Mod: 1 }, "Globals.Mod");
     
     // Messages indexes - compound index for efficient queue queries
     let mcollection = db.collection("Messages");
@@ -630,13 +636,16 @@ function buildUpdateDoc(mod, element, operation, value) {
   }
 }
 function processValue(value) {
-  if (isObject(value) || isArray(value)) {
-      return value;
-  } else if (!isNaN(value) && value !== "") {
-      return Number(value);
-  } else {
-      return value;
-  }
+  // Preserve the caller's JSON type. This used to coerce any numeric-looking
+  // string to a Number (`Number(value)`), which silently corrupted string fields
+  // whose value happens to be all digits - Discord role IDs, ConfigVersion,
+  // numeric GUIDs - turning e.g. "123456789" into the number 123456789 in Mongo.
+  // Enforce's typed deserializer then can't read a JSON number back into a
+  // `string` field ("Cannot convert to string"), so the ENTIRE config document
+  // fails to load and every feature depending on it (humanity, leaderboards,
+  // toasts, block rules...) breaks. The client is authoritative about types;
+  // arithmetic ($inc) goes through the transaction path and never reaches here.
+  return value;
 }
 /**
  * Wraps the provided logger so that every log message is prefixed with "[mod.functionName]".

@@ -126,6 +126,7 @@ class UFModSettingsEndpoint extends UFBaseEndpoint {
 	 * @return Call ID or -1 on error
 	 */
 	int Register(string modId, string modName, string author, string tmpl, TStringArray globals) {
+		if (!GetGame().IsServer()) return -1;
 		if (!g_UFramework){
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;
@@ -163,6 +164,7 @@ class UFModSettingsEndpoint extends UFBaseEndpoint {
 	 * @note Callback signature: void OnRegistered(int cid, int status, string oid, string data)
 	 */
 	int Register(string modId, string modName, string author, string tmpl, TStringArray globals, Class cbInstance, string cbFunction) {
+		if (!GetGame().IsServer()) return -1;
 		if (!g_UFramework){
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;
@@ -197,6 +199,7 @@ class UFModSettingsEndpoint extends UFBaseEndpoint {
 	 * @return Call ID or -1 on error
 	 */
 	int Register(string modId, string modName, string author, string tmpl, TStringArray globals, UFCallbackBase cb) {
+		if (!GetGame().IsServer()) return -1;
 		if (!g_UFramework){
 			UFLog.Err("[UF] g_UFramework is NULL - framework not ready");
 			return -1;

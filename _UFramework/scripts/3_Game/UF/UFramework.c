@@ -821,8 +821,23 @@ class UFramework extends Managed {
 		}
 	}
 	
-	protected bool m_InitialTokenReceived = false;
-	
+	/**
+	 * Resets the stale auth-request cooldowns from the previous session so a
+	 * server hop / soft reconnect can immediately (re)request a token instead of
+	 * being throttled by the old session's rate-limit stamps (these live on this
+	 * 3_Game singleton, which survives mission teardown). Called from
+	 * MissionGameplay.OnMissionStart on the client.
+	 *
+	 * @note The "have we initialized this session" decision is NOT here - it now
+	 *       lives on the mission (RunUFSessionInit / m_UFSessionInitDispatched),
+	 *       which is per-mission and so is inherently correct across hops.
+	 */
+	void ResetSessionInit(){
+		m_AuthRetries = 0;
+		m_LastForcedAuthRequest = 0;
+		m_LastRequestAuthRetry = 0;
+	}
+
 	/**
 	 * Native RPC handler for receiving auth token and config from server.
 	 * Called via OnRPC in PlayerBase or MissionBase.
@@ -885,17 +900,17 @@ class UFramework extends Managed {
 	protected void OnTokenReceived(){
 		// Always check and renew random numbers to prevent starvation during long sessions
 		CheckAndRenewQRandom();
-		
-		// Only run full initialization on first token
-		if (!m_InitialTokenReceived){
-			m_InitialTokenReceived = true;
-			UFLog.Info("[UAPI] Initial token received, initializing services");
-			UF().api().Status(this, "CBStatusCheck");
-			UF().ds().GetUser(GetDayZGame().GetSteamId(), GetDayZGame(), "CBCacheDiscordInfo");
-			// NOTE: UFrameworkReadyTokenReceived is now fired from CBStatusCheck after we know the OpenAI/Discord status
-		} else {
-			UFLog.Info("[UAPI] Token renewed successfully");
-		}
+
+		if (m_IsServer) return;
+
+		UFLog.Debug("[Auth] Token received on client - notifying mission to run/confirm session init");
+		// Drive the per-connection init off the CURRENT mission instead of a
+		// process-lifetime flag: the mission is recreated on every server hop /
+		// soft reconnect, so RunUFSessionInit re-runs the status check + Discord
+		// fetch and re-fires UFrameworkReady there - even though this 3_Game
+		// singleton and its cached token survived the mission teardown. The
+		// mission collapses repeat tokens (renewals) to a single init per mission.
+		g_Game.GameScript.CallFunction(g_Game.GetMission(), "RunUFSessionInit", NULL, NULL);
 	}
 	
 	/**
@@ -1162,17 +1177,123 @@ class UFramework extends Managed {
 		}
 	}
 	
+	/**
+	 * Removes every case-insensitive occurrence of a word from a string.
+	 *
+	 * @param input String to filter
+	 * @param word Word to remove - must be ASCII: IndexOf returns a BYTE offset, and an ASCII
+	 *             match can never land inside a multi-byte sequence, so splitting with the
+	 *             byte-based Substring is safe even when the rest of the string is not ASCII.
+	 * @return input with every occurrence of word removed
+	 */
+	static string StripWordCI(string input, string word){
+		string result = input;
+		int wordLen = word.Length();
+		// Each pass removes wordLen bytes, so this always terminates. The guard is only here
+		// because an infinite loop in Enforce takes the whole server with it.
+		for (int guard = 0; guard < 32; guard++){
+			string lower = result;
+			lower.ToLower();
+			int at = lower.IndexOf(word);
+			if (at < 0){
+				break;
+			}
+			result = result.Substring(0, at) + result.Substring(at + wordLen, result.Length() - at - wordLen);
+		}
+		return result;
+	}
+
+	/**
+	 * Screens a webhook username so Discord will accept the post.
+	 *
+	 * Discord rejects the ENTIRE webhook POST with a 400 when the username contains "clyde" or
+	 * "discord" (case-insensitive) or runs past 80 characters. Screening here fixes it once for
+	 * every consumer, which matters because the name is usually a relayed PLAYER name that the
+	 * server does not control - and combined with the silent fire-and-forget post, a player
+	 * whose name contains "discord" would simply never get a message through.
+	 *
+	 * @param botName Proposed webhook username (may be empty)
+	 * @return A name Discord will accept. May be "" - Discord then falls back to the webhook's
+	 *         own configured name, which is always valid.
+	 */
+	static string SanitizeWebhookName(string botName){
+		string name = botName;
+		name = StripWordCI(name, "clyde");
+		name = StripWordCI(name, "discord");
+		name.TrimInPlace();
+		// 80 CHARACTERS, not bytes - a byte-based cut would split a multi-byte name.
+		if (name.LengthUtf8() > 80){
+			name = name.SubstringUtf8(0, 80);
+		}
+		return name;
+	}
+
+	/**
+	 * Posts a message to a Discord webhook (fire and forget).
+	 *
+	 * @param webhookUrl Discord webhook URL
+	 * @param message Message content
+	 * @param botName Webhook username override (screened - see SanitizeWebhookName)
+	 * @param botAvatarUrl Webhook avatar override
+	 *
+	 * @note Failures are silent here. Use the 6-argument overload when you need to know whether
+	 *       the post actually landed - with no local echo, a dropped post vanishes with no
+	 *       feedback to the player at all.
+	 */
 	static void DiscordMessage(string webhookUrl, string message, string botName = "", string botAvatarUrl = ""){
 		UDiscordObject DiscordMessage = new UDiscordObject;
 		DiscordMessage.content = message;
-		DiscordMessage.username = botName;
+		DiscordMessage.username = SanitizeWebhookName(botName);
 		DiscordMessage.avatar_url = botAvatarUrl;
 		Post(webhookUrl, DiscordMessage.ToJson());
 	}
-	
+
+	/**
+	 * Posts a message to a Discord webhook and reports the outcome to a callback.
+	 *
+	 * @param webhookUrl Discord webhook URL
+	 * @param message Message content
+	 * @param botName Webhook username override (screened - see SanitizeWebhookName)
+	 * @param botAvatarUrl Webhook avatar override
+	 * @param cbInstance Callback instance
+	 * @param cbFunction Callback function name
+	 * @return Call ID for tracking/cancellation, or -1 if the arguments are unusable
+	 *
+	 * @note Six arguments with NO defaults, so this can never collide with the fire-and-forget
+	 *       overload above (reachable at 2, 3 or 4 arguments).
+	 * @note A webhook POST answers 204 with an empty body, so the response object carries no
+	 *       fields - what the success path tells you is that Discord accepted the post. A
+	 *       rejected one (deleted webhook, bad name, rate limit) lands on the error path.
+	 *
+	 * @usage int cid = UF.DiscordMessage(url, msg, name, avatar, this, "CBWebhookSent");
+	 */
+	static int DiscordMessage(string webhookUrl, string message, string botName, string botAvatarUrl, Class cbInstance, string cbFunction){
+		if (webhookUrl == "" || message == ""){
+			UFLog.Err("[UF] DiscordMessage requires both a webhook URL and a message");
+			return -1;
+		}
+		UDiscordObject obj = new UDiscordObject;
+		obj.content = message;
+		obj.username = SanitizeWebhookName(botName);
+		obj.avatar_url = botAvatarUrl;
+		if (!cbInstance || cbFunction == ""){
+			Post(webhookUrl, obj.ToJson());
+			return 0;
+		}
+		return Post(webhookUrl, obj.ToJson(), new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, ""));
+	}
+
 	static void DiscordObject(string webhookUrl, UDiscordObject discordObject){
+		if (!discordObject){
+			UFLog.Err("[UF] DiscordObject called with a NULL object");
+			return;
+		}
+		// The other route a caller-supplied username reaches a webhook, so it needs the same
+		// screening. Mutates the passed object instead of copying it (it carries an embeds
+		// array); it is a send-once payload, so that is safe.
+		discordObject.username = SanitizeWebhookName(discordObject.username);
 		Post(webhookUrl, discordObject.ToJson());
-	} 
+	}
 	
 	/**
 	 * Converts REST API error code to human-readable string.
@@ -1351,8 +1472,11 @@ class UFramework extends Managed {
 			}
 			
 			// Fire the ready event AFTER we've set the OpenAI/Discord status flags
-			// This ensures mods can use AI Chat immediately after receiving this event
-			if (!m_IsServer && m_InitialTokenReceived){
+			// so mods can use AI Chat immediately. Client-only; the mission's
+			// UFrameworkReadyTokenReceived is idempotent per mission, so firing it
+			// on every client status check (including on a hop) fires UFrameworkReady
+			// exactly once per mission.
+			if (!m_IsServer){
 				UFLog.Debug("[UAPI] Firing UFrameworkReadyTokenReceived event (OpenAI=" + m_UOpenAIEnabled + ", Discord=" + m_UDiscordEnabled + ")");
 				g_Game.GameScript.CallFunction(g_Game.GetMission(), "UFrameworkReadyTokenReceived", NULL, NULL);
 			}
@@ -1391,8 +1515,9 @@ class UFramework extends Managed {
 		}
 		
 		// Fire ready event even on failure so mods aren't left waiting forever
-		// They can check UF().IsOpenAIEnabled() to see if AI is available
-		if (!m_IsServer && m_InitialTokenReceived){
+		// They can check UF().IsOpenAIEnabled() to see if AI is available.
+		// Client-only; the mission dedupes the ready fire per mission.
+		if (!m_IsServer){
 			UFLog.Debug("[UAPI] Firing UFrameworkReadyTokenReceived event (status check failed, OpenAI=" + m_UOpenAIEnabled + ")");
 			g_Game.GameScript.CallFunction(g_Game.GetMission(), "UFrameworkReadyTokenReceived", NULL, NULL);
 		}

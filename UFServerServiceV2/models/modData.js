@@ -89,7 +89,7 @@ async function scanInstalledMods() {
           // Iterate over all keys in the player document
           for (const key of Object.keys(playerDoc)) {
             // Skip system fields (these are not mod subdocuments)
-            if (key === '_id' || key === 'GUID' || key === 'LastUpdate') continue;
+            if (key === '_id' || key === 'GUID' || key === 'LastUpdate' || key === 'Public') continue;
             
             // Count this as a player-mod subdocument entry
             // Note: "Players" refers to subdocuments within player records, not full player documents
@@ -258,11 +258,12 @@ async function deleteModData(modName) {
     const SYSTEM_MODS = new Set([
       'AUTH', 'auth', 'Auth', 'System', 'system', 'SYSTEM',
       'UniversalApiStatus', 'universalapistatus',
-      'GUID', 'guid', 'LastUpdate', 'lastupdate', '_id'
+      'GUID', 'guid', 'LastUpdate', 'lastupdate', '_id',
+      'Public', 'public'
     ]);
 
     if (SYSTEM_MODS.has(modName)) {
-      throw new Error('Cannot delete system/backend data. AUTH, System, and player identity fields (GUID/LastUpdate) are protected.');
+      throw new Error('Cannot delete system/backend data. AUTH, System, the Public data container, and player identity fields (GUID/LastUpdate) are protected.');
     }
 
     const db = await getDb();

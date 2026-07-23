@@ -21,7 +21,19 @@ modded class Weapon_Base extends Weapon {
 			OnStoreSave(ctxdata.GetWriteContext());
 			OnStoreLoad(ctxdata.GetReadContext(), dummy_version);
 			/*g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(weap.ValidateAndRepair,100,false);*/
-			for (int mi = 0; mi < GetMuzzleCount(); ++mi)
+			// Restore ammo to ONLY the muzzle that was saved. SaveEntity (ItemStore.c)
+			// captures the chambered round + internal-mag ammo for weap.GetCurrentMuzzle()
+			// alone and stores that index as "m_CurrentMuzzle". The old loop pushed that
+			// single saved round into EVERY muzzle, duplicating (or mis-loading) ammo on
+			// multi-barrel weapons such as break-action double-barrels.
+			int muzzleCount = GetMuzzleCount();
+			int mi = data.GetInt("m_CurrentMuzzle");
+			if (mi < 0 || mi >= muzzleCount) { mi = GetCurrentMuzzle(); }
+			// Only restore into a valid muzzle. The replaced all-muzzle loop implicitly
+			// no-op'd on a muzzle-less weapon; keep that safety so we can never push a
+			// cartridge at an out-of-range index (GetCurrentMuzzle() is no better a
+			// fallback when muzzleCount is 0).
+			if (mi >= 0 && mi < muzzleCount)
 			{
 				if (data.m_ChamberedRound){
 					UFLog.Debug("Pushing Round to Chamber");

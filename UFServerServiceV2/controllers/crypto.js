@@ -30,8 +30,17 @@ router.post('/:from', requirePlayerOrServerAuth, (req, res)=>{
 
 async function DoCryptoConvert(res, req, from, to, amount){
         try {
-            let rvalue = (await GetRate(from,to)) * amount;
-            res.json({Status: "Success", Error: "", Value: rvalue})
+            const amt = Number(amount);
+            if (!Number.isFinite(amt)) {
+                return res.json({Status: "Error", Error: "Invalid amount", Value: -1});
+            }
+            const rate = await GetRate(from, to);
+            // GetRate returns -1 for an unknown/miscased currency; the old code did
+            // -1 * amount and returned it as Status:"Success" (a bogus negative rate).
+            if (rate === -1 || !Number.isFinite(rate)) {
+                return res.json({Status: "Error", Error: `Unknown currency: ${from} or ${to}`, Value: -1});
+            }
+            res.json({Status: "Success", Error: "", Value: rate * amt})
         }
         catch (err){
             res.json({Status: "Error", Error: `${err}`, Value: -1});

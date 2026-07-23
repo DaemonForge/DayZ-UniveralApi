@@ -9,8 +9,14 @@ class UJSONHandler<Class T>
 			m_Serializer = new JsonSerializer;
 		
 		if (stringData == "" || !m_Serializer.ReadFromString(data, stringData, error)) {
-			Print(stringData);
-			Error2("[UF] FROM STRING", "Error Creating Data from Json : " + error);
+			// Was Error2(), which raises a Virtual Machine Exception + crash-log line on EVERY
+			// failed parse. A parse failure here is a normal, recoverable outcome: the caller
+			// checks this bool return and forwards UF_JSONERROR (see objectcallback.c OnSuccess,
+			// which already logs a slice of the offending body). Logging quietly to the RPT
+			// instead stops a bad/legacy document (e.g. a numeric ConfigVersion that can't coerce
+			// to a script string) from spamming VM exceptions on every ~5s retry. Note: UFLog is
+			// not usable here - it lives in _UFramework, which loads AFTER _UFBase.
+			PrintToRPT("[UF] FromString parse failed: " + error);
 			return false;
 		}
 		return true;

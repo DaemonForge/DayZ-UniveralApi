@@ -895,6 +895,17 @@ class UUtil extends UUtilBase {
 	        // Process 4 characters (one Base64 block).
 	        for (int k = 0; k < 4; k++)
 	        {
+	            // Guard against a base64 string whose length is not a multiple of 4
+	            // (truncated data, or a short non-base64 error body that slipped
+	            // through - e.g. "BadRequest"). Reading past the end here raised a
+	            // "Wrong parameter value" VM exception and crashed the client. Treat
+	            // the missing tail as padding instead of overrunning Substring.
+	            if (i >= len)
+	            {
+	                indices[k] = 0;
+	                padCount++;
+	                continue;
+	            }
 	            string ch = base64String.Substring(i, 1);
 	            i++;
 	            if (ch == "=")
@@ -1255,6 +1266,11 @@ class UUtil extends UUtilBase {
 	 *   For multilingual servers (Russian, Chinese, etc.), use keepInternational=true.
 	 *   For strict ASCII-only output, use StripNonASCII() after sanitization.
 	 *
+	 *   The defaults (removeUnmapped=true, keepInternational=true) now strip emoji AND keep
+	 *   international text - previously you had to give up one for the other. Mapped emoji
+	 *   become ASCII art, unmapped ones are dropped by StripUnsupportedCharacters(). The
+	 *   residual is a few old BMP symbol emoji; see that function's "Known residual".
+	 *
 	 * Related Functions:
 	 *   - StripUnsupportedCharacters(): Keeps all DayZ language characters, strips emojis
 	 *   - StripNonASCII(): Strips everything except pure ASCII (English only)
@@ -1427,17 +1443,21 @@ class UUtil extends UUtilBase {
 	 * Returns:
 	 *   String with only DayZ-supported language characters.
 	 *
-	 * Unicode Ranges Preserved:
-	 *   - Basic Latin:        0x0020-0x007E (ASCII printable)
-	 *   - Latin Extended-A:   0x0100-0x017F (Polish, Czech, Turkish, etc.)
-	 *   - Latin Extended-B:   0x0180-0x024F (additional Latin)
-	 *   - Latin Supplement:   0x0080-0x00FF (German, French, Spanish, etc.)
-	 *   - Cyrillic:           0x0400-0x04FF (Russian)
-	 *   - Hangul Syllables:   0xAC00-0xD7AF (Korean)
-	 *   - Hiragana:           0x3040-0x309F (Japanese)
-	 *   - Katakana:           0x30A0-0x30FF (Japanese)
-	 *   - CJK Unified:        0x4E00-0x9FFF (Chinese/Japanese Kanji)
-	 *   - CJK Extension A:    0x3400-0x4DBF (Rare CJK)
+	 * How it decides (UTF-8 byte length, not ToAscii):
+	 *   1 byte  = U+0000-U+007F  ASCII                                    -> printable kept
+	 *   2 bytes = U+0080-U+07FF  Latin supplement, Greek, Cyrillic, Arabic -> kept
+	 *   3 bytes = U+0800-U+FFFF  CJK, Hangul, Kana                         -> kept
+	 *   4 bytes = U+10000+       astral plane                              -> STRIPPED
+	 *
+	 *   Every modern emoji (U+1F300+), regional-indicator flag pair and skin-tone
+	 *   modifier is astral, and no DayZ-supported language is - so the byte length
+	 *   separates the two cleanly, which ToAscii() alone cannot do.
+	 *
+	 * Known residual:
+	 *   A handful of OLD emoji live in the 3-byte BMP (U+2600-U+27BF: (sun), (warning),
+	 *   (check mark)) and are indistinguishable from legitimate punctuation such as
+	 *   en-dashes and curly quotes without decoding full codepoints. Those are the emoji
+	 *   map's job - ReplaceEmojisWithASCII() runs before this in SanitizeString().
 	 *
 	 * Example Usage:
 	 * @code
@@ -1448,48 +1468,54 @@ class UUtil extends UUtilBase {
 	static string StripUnsupportedCharacters(string input, bool keepWhitespace = true)
 	{
 		string result = "";
-		int len = input.Length();
-		
+		// Utf8 variants iterate CHARACTERS. Length()/Substring() are BYTE based, so the old
+		// loop handed ToAscii() one byte of a multi-byte sequence at a time - it could never
+		// classify anything above ASCII, which is why nothing was ever actually stripped.
+		// ponytail: SubstringUtf8 rescans from the start, so this is O(n^2) on byte length.
+		// Fine for names and chat lines; revisit if it is ever pointed at a large document.
+		int len = input.LengthUtf8();
+
 		for (int i = 0; i < len; i++)
 		{
-			string ch = input.Substring(i, 1);
-			int code = ch.ToAscii();
-			
-			// ToAscii() returns:
-			// - Valid code (0-127) for ASCII characters
-			// - Values 128-255 for Latin-1 Supplement (accented Latin chars)
-			// - 0 or negative for multi-byte Unicode (Cyrillic, CJK, etc.)
-			
-			// Keep printable ASCII (32-126)
-			if (code >= 32 && code <= 126)
+			string ch = input.SubstringUtf8(i, 1);
+			// Byte length of the single character tells us its plane. This is plain UTF-8
+			// arithmetic - unlike ToAscii(), whose behaviour is only documented for ASCII.
+			int bytes = ch.Length();
+
+			// Malformed UTF-8 can make LengthUtf8() disagree with what SubstringUtf8() can
+			// actually return; bail rather than spin out the rest of the count on "".
+			if (bytes <= 0)
 			{
+				break;
+			}
+
+			if (bytes == 1)
+			{
+				int code = ch.ToAscii();
+				// Keep printable ASCII (32-126)
+				if (code >= 32 && code <= 126)
+				{
+					result += ch;
+				}
+				// Keep whitespace characters (tab, newline, carriage return)
+				else if (keepWhitespace && (code == 9 || code == 10 || code == 13))
+				{
+					result += ch;
+				}
+				// Skip control characters (0-31 except whitespace)
+			}
+			else if (bytes == 4)
+			{
+				// Astral plane - emoji, flags, skin tones. Dropped.
+			}
+			else
+			{
+				// 2-3 bytes: Cyrillic, CJK, Hangul, Kana, extended Latin - the scripts this
+				// function exists to preserve.
 				result += ch;
 			}
-			// Keep Extended Latin / Latin-1 Supplement (128-255: ä ö ü ß é è ç ñ etc.)
-			else if (code >= 128 && code <= 255)
-			{
-				result += ch;
-			}
-			// Keep whitespace characters (tab, newline, carriage return)
-			else if (keepWhitespace && (code == 9 || code == 10 || code == 13))
-			{
-				result += ch;
-			}
-			// For multi-byte Unicode (code <= 0 from ToAscii()):
-			// We need to check if it's a supported script or an emoji/special character
-			// Unfortunately, ToAscii() can't distinguish Cyrillic from emoji
-			// Both return 0 or negative. We'll use a heuristic approach.
-			else if (code <= 0)
-			{
-				// Multi-byte character - we'll allow it through as DayZ's engine
-				// handles these for supported languages. The engine itself will
-				// render ? or skip truly unsupported glyphs.
-				// This preserves Cyrillic, CJK, Hangul, Kana, etc.
-				result += ch;
-			}
-			// Skip control characters (0-31 except whitespace) and other edge cases
 		}
-		
+
 		return result;
 	}
 	
@@ -1509,8 +1535,11 @@ class UUtil extends UUtilBase {
 	 *
 	 * Note:
 	 *   This only removes emojis that are in the known emoji list. Unknown
-	 *   emojis may still pass through. For complete emoji removal, consider
-	 *   using StripNonASCII() but that removes ALL non-ASCII characters.
+	 *   emojis may still pass through - that is inherent to this function, which
+	 *   promises to preserve ALL other Unicode (including astral-plane CJK).
+	 *   For near-complete emoji removal that still keeps Russian/CJK/Hangul, use
+	 *   StripUnsupportedCharacters() instead; StripNonASCII() also works but
+	 *   removes ALL non-ASCII characters.
 	 *   To add new emojis, update InitializeEmojiMappings() in UUtilBase.c
 	 *
 	 * Example Usage:

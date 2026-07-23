@@ -62,12 +62,15 @@ class UAIChatAgent<Class T> extends Managed {
     protected ref array<ref UFAIChatPending> m_PendingRequests;
     protected bool m_Creating;
 
-    // Strong handle to the current polling callback. CALL_CATEGORY_SYSTEM CallLater does NOT keep
-    // its bound target alive, so without this ref the poll callback is freed during the 1s delay
-    // before ExecutePoll runs (dropping the poll / use-after-free). ExecutePoll clears this ref,
-    // breaking the temporary agent<->callback cycle; a mission teardown that clears the queue
-    // mid-poll can leak one agent+callback - a bounded cost versus breaking every polled response.
-    protected ref UFCallbackBase m_PendingPollCallback;
+    // Strong handles to the in-flight polling callbacks. CALL_CATEGORY_SYSTEM CallLater does NOT
+    // keep its bound target alive, so without a ref the poll callback is freed during the 1s delay
+    // before ExecutePoll runs (dropping the poll / use-after-free). This is an ARRAY, not a single
+    // slot, because multiple messages can poll concurrently (OnSessionCreated flushes every queued
+    // request into its own poll chain) - a single slot let a second poll evict and free the first
+    // while its CallLater timer was still outstanding. Each ExecutePoll removes only its own entry;
+    // a mission teardown that clears the queue mid-poll leaks the currently pending set - a bounded
+    // cost versus breaking every polled response.
+    protected ref array<ref UFCallbackBase> m_PendingPollCallbacks;
     
     // Configurable poll timeout in seconds (default 90)
     protected int m_PollTimeout;
@@ -80,6 +83,7 @@ class UAIChatAgent<Class T> extends Managed {
         m_PollTimeout = 90;
         m_Creating = false;
         m_PendingRequests = new array<ref UFAIChatPending>;
+        m_PendingPollCallbacks = new array<ref UFCallbackBase>;
         m_History = new array<autoptr UAIChatHistoryEntry>;
         m_StaticContext = new array<autoptr UAIChatContext>;
         m_Tools = new array<autoptr UAIChatToolDef>;
@@ -90,9 +94,13 @@ class UAIChatAgent<Class T> extends Managed {
         RegisterTools(m_Tools);
     }
     
-    // Called by polling callbacks to keep themselves alive during CallLater delay
-    void SetPendingPollCallback(UFCallbackBase cb){
-        m_PendingPollCallback = cb;
+    // Called by polling callbacks to keep themselves alive during the CallLater delay.
+    // Each concurrent poll adds/removes its OWN entry, so a second poll can't free the first.
+    void AddPendingPollCallback(UFCallbackBase cb){
+        if (cb) m_PendingPollCallbacks.Insert(cb);
+    }
+    void RemovePendingPollCallback(UFCallbackBase cb){
+        if (cb) m_PendingPollCallbacks.RemoveItem(cb);
     }
     
     // Set the polling timeout in seconds (default 90). Override in subclass or call before Chat().

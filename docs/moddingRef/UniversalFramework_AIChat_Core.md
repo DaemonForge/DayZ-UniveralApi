@@ -65,10 +65,10 @@ npc.Chat("Hello!", this, "OnResponse");
 Best for **client-side chat** or when you have an existing chat ID from the server.
 
 ```enforce
-// SERVER: Create chat
+// SERVER: Create chat via the static factory
 // Parameters: systemMessage, callbackTarget, callbackFunc, model, maxHistory
 // NOTE: The callback is for MESSAGE responses, not creation!
-autoptr UStringAIChatHandler serverHandler = new UStringAIChatHandler(
+autoptr UStringAIChatHandler serverHandler = UStringAIChatHandler.CreateNew(
     "You are a helpful assistant", this, "OnMessageResponse", "gpt-4o-mini", 25);
 
 // To get ChatId when creation completes, use NotifyOnCreated
@@ -114,7 +114,7 @@ Handler classes allow clients to interact with AI chats after the server creates
 
 ### UStringAIChatHandler - String Responses
 
-**Constructor 1: Create new chat (SERVER ONLY)**
+**`CreateNew()` - Create new chat (SERVER ONLY, static factory)**
 
 Chat creation happens automatically - messages can be sent immediately (they queue until ready).
 
@@ -128,13 +128,13 @@ Chat creation happens automatically - messages can be sent immediately (they que
 | `allowedPlayers` | array\<string\> | Optional GUIDs/SteamID64s allowed to access this chat (NULL/empty = public) |
 
 ```enforce
-autoptr UStringAIChatHandler handler = new UStringAIChatHandler(
+autoptr UStringAIChatHandler handler = UStringAIChatHandler.CreateNew(
     "You are a helpful NPC.", this, "OnMessage", "gpt-4o-mini");
 ```
 
-> **Note:** When creating a new chat, explicitly pass the model parameter to distinguish from the "Existing Chat" constructor.
+> **Note:** Creation is a static factory (`CreateNew`), not a constructor. Enforce binds construction calls to the first-declared constructor, so a second same-named create-constructor could never be dispatched to - `new UStringAIChatHandler(...)` with create arguments fails with "Too many parameters".
 
-**Constructor 2: Connect to existing chat (SERVER or CLIENT)**
+**Constructor: Connect to existing chat (SERVER or CLIENT)**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -176,7 +176,7 @@ void OnChatCreated(int cid, int status, string chatId, bool success);
 
 ### UAIChatHandler<T> - Typed Responses
 
-**Constructor 1: Create new chat (SERVER ONLY)**
+**`CreateNew()` - Create new chat (SERVER ONLY, static factory)**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -188,11 +188,11 @@ void OnChatCreated(int cid, int status, string chatId, bool success);
 | `maxHistory` | int | Max history entries (optional) |
 
 ```enforce
-autoptr UAIChatHandler<MyResponse> handler = new UAIChatHandler<MyResponse>(
+autoptr UAIChatHandler<MyResponse> handler = UAIChatHandler<MyResponse>.CreateNew(
     "You are helpful.", this, "OnMessage", mySchema);
 ```
 
-**Constructor 2: Connect to existing chat (SERVER or CLIENT)**
+**Constructor: Connect to existing chat (SERVER or CLIENT)**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -223,7 +223,7 @@ class ServerNPCManager {
         m_Player = player;
         
         // Create the chat on server
-        m_Handler = new UStringAIChatHandler(
+        m_Handler = UStringAIChatHandler.CreateNew(
             "You are a friendly trader NPC.", this, "OnNPCMessage", "gpt-4o-mini", 25);
         
         // Set a SEPARATE callback for when creation completes

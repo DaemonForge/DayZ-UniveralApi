@@ -192,7 +192,7 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
     void ScheduleDelayedPoll(UAIChatAgent<T> agent, int cid){
         UFLog.Debug("[UAIChatAgentSendCB<T>] ScheduleDelayedPoll - CID: " + cid + ", MessageId: " + m_PendingMessageId);
         // Store a reference to prevent garbage collection until CallLater fires
-        agent.SetPendingPollCallback(this);
+        agent.AddPendingPollCallback(this);
         GetGame().GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(ExecutePoll, 1000, false, cid);
     }
     
@@ -202,7 +202,7 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
         
         // Clear the agent's reference to us since we're about to make the API call
         if (agent) {
-            agent.SetPendingPollCallback(NULL);
+            agent.RemovePendingPollCallback(this);
         }
         
         if (!agent) {

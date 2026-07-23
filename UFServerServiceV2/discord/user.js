@@ -1,5 +1,5 @@
 const client = require("./bot.js");
-const {User, GuildMember, Guild} = require("discord.js");
+const {User, GuildMember, Guild, PermissionFlagsBits} = require("discord.js");
 
 const {NormalizeToGUID, createLogger} = require('../utils');
 const logger = createLogger(global.logger, 'discord');
@@ -15,9 +15,10 @@ async function AddRole(req, res) {
     }
     let GUID = NormalizeToGUID(req.params.GUID);
         try{
-            let dsInfo = GetDiscordObj(GUID);
+            // rethrow=true: a transient DB failure surfaces via the outer catch
+            // as Status "Error" (retryable), not a false "NotSetup".
+            let dsInfo = await GetDiscordObj(GUID, true);
             let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-            dsInfo = await dsInfo;
             let RawData = req.body;
             let Role = RawData.Role;
             let resObj;
@@ -67,9 +68,10 @@ async function RemoveRole(req, res){
                 logger.info(`Error: Discord RemoveRole - Player doesn't exist`, { GUID });
                 return res.status(200).json({Status: "NotFound", Error: `Player Doesn't have discord set up`, Roles: [], VoiceChannel: "", id: "0", Username: "", GlobalName: "", Avatar: "" });
             } 
-            let dsInfo = GetDiscordObj(GUID);
+            // rethrow=true: a transient DB failure surfaces via the outer catch
+            // as Status "Error" (retryable), not a false "NotSetup".
+            let dsInfo = await GetDiscordObj(GUID, true);
             let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-            dsInfo = await dsInfo;
             if (dsInfo === undefined || dsInfo.id === undefined || dsInfo.id === "0" ){
                 logger.info(`Discord RemoveRole - User doesn't have discord set up`, { GUID });
                 return res.status(200).json(resObj = {Status: "NotSetup", Error: `Player Doesn't have discord set up`, Roles: [], VoiceChannel: "", id: "0", Username: "", GlobalName: "", Avatar: "" });
@@ -108,7 +110,10 @@ async function GetUserAndRoles(req, res){
     let GUID = NormalizeToGUID(req.params.GUID);
     logger.info("GetUserAndRoles request", { GUID });
     try{
-        let dsInfo = await GetDiscordObj(GUID);
+        // rethrow: a DB failure must surface as Status "Error", not "NotSetup" -
+        // the game client wipes its cached Discord profile and shows the link
+        // prompt on NotSetup, which must mean "genuinely not linked" only
+        let dsInfo = await GetDiscordObj(GUID, true);
         if (dsInfo?.id  === undefined || dsInfo.id === "0" ){
             logger.info("Can't find Player in database", { GUID });
             res.status(200);
@@ -152,9 +157,10 @@ async function GetUserAndRoles(req, res){
 async function PlayerVoiceGetChannel(req, res){
     let GUID = NormalizeToGUID(req.params.GUID);
     try {
-        let dsInfo = GetDiscordObj(GUID);
+        // rethrow=true: a transient DB failure surfaces via the outer catch as
+        // a retryable Status "Error", not a false "NotSetup".
+        let dsInfo = await GetDiscordObj(GUID, true);
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        dsInfo = await dsInfo;
         if (dsInfo !== undefined && dsInfo.id !== undefined &&  dsInfo.id !== "0"){
             try {
                 let player = await guild.members.fetch(dsInfo.id);
@@ -181,11 +187,17 @@ async function PlayerVoiceGetChannel(req, res){
 
 async function PlayerVoiceMute(req, res){
     let GUID = NormalizeToGUID(req.params.GUID);
-        let dsInfo = GetDiscordObj(GUID);
         let RawData = req.body;
         let State = (RawData.State === 1);
+        // rethrow=true + guard: a transient DB failure returns a retryable
+        // Status "Error", not a false "NotSetup".
+        let dsInfo;
+        try { dsInfo = await GetDiscordObj(GUID, true); }
+        catch (err) {
+            logger.warn(`Error looking up Discord user for voice mute`, { GUID, error: `${err}` });
+            return res.status(500).json({Status: "Error", Error: `${err}`});
+        }
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        dsInfo = await dsInfo;
         if (dsInfo !== undefined && dsInfo.id !== undefined &&  dsInfo.id !== "0"){
             try {
                 let player = await guild.members.fetch(dsInfo.id);
@@ -220,14 +232,19 @@ async function PlayerVoiceMute(req, res){
 async function PlayerVoiceKick(req, res){
     // Normalize the player's GUID from the request parameters
     let GUID = NormalizeToGUID(req.params.GUID);
-        // Get Discord info for the player
-        let dsInfo = GetDiscordObj(GUID);
         // Get the reason for kicking from the request body
         let RawData = req.body;
         let Reason = RawData.Text || "";
+        // Get Discord info (rethrow=true + guard: a transient DB failure returns
+        // a retryable Status "Error", not a false "NotSetup")
+        let dsInfo;
+        try { dsInfo = await GetDiscordObj(GUID, true); }
+        catch (err) {
+            logger.warn(`Error looking up Discord user for voice kick`, { GUID, error: `${err}` });
+            return res.status(500).json({Status: "Error", Error: `${err}`});
+        }
         // Fetch the Discord guild/server
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        dsInfo = await dsInfo;
         // Check if the player has Discord information
         if (dsInfo !== undefined && dsInfo.id !== undefined &&  dsInfo.id !== "0"){
             try {
@@ -261,9 +278,15 @@ async function PlayerVoiceKick(req, res){
 async function ChannelVoiceMove(req, res){
     let GUID = NormalizeToGUID(req.params.GUID);
     let ChannelId = req.params.id;
-        let dsInfo = GetDiscordObj(GUID);
+        // rethrow=true + guard: a transient DB failure returns a retryable
+        // Status "Error", not a false "NotSetup".
+        let dsInfo;
+        try { dsInfo = await GetDiscordObj(GUID, true); }
+        catch (err) {
+            logger.warn(`Error looking up Discord user for channel move`, { GUID, error: `${err}` });
+            return res.status(500).json({Status: "Error", Error: `${err}`});
+        }
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        dsInfo = await dsInfo;
         if (dsInfo !== undefined && dsInfo.id !== undefined &&  dsInfo.id !== "0"){
             try {
                 let player = await guild.members.fetch(dsInfo.id);
@@ -273,9 +296,11 @@ async function ChannelVoiceMove(req, res){
                     res.json({Status: `Error`, Error: `Channel doesn't exsit`});
                     return;
                 }
-                if (req.isServer || (channel.permissionsFor(player).has('VIEW_CHANNEL') && channel.permissionsFor(player).has('CONNECT') )) {
+                // v14 removed the SCREAMING_SNAKE permission names - they throw
+                // "Invalid bitfield flag or number", which made every move look like "not found".
+                if (req.isServer || (channel.permissionsFor(player)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect]) ?? false)) {
                     try {
-                        let oldchannel = player.voice.channelID;
+                        let oldchannel = player.voice.channelId;
                         let result = await player.voice.setChannel(ChannelId);
                         logger.info(`Moved Discord User to new channel`, { GUID, fromChannel: oldchannel, toChannel: ChannelId });
                         res.json({Status: "Success", Error: ""})
@@ -301,11 +326,20 @@ async function ChannelVoiceMove(req, res){
 
 async function SendMessageUser(req, res){
     let guid = NormalizeToGUID(req.params.GUID);
-        let RawData = req.body; 
-        let guild = client.guilds.fetch(global.config.Discord.Guild_Id);
+        let RawData = req.body;
         let message = RawData.Message;
-        let userObj = await GetDiscordObj(guid);
-        guild = await guild;
+        // rethrow=true + guard: a transient DB failure must return a retryable
+        // Status "Error", not a false "NotSetup" (which the client treats as a
+        // terminal "not linked" and permanently drops the DM). Mirrors
+        // GetUserAndRoles. Guild fetch moved below so the early error return
+        // can't leave a floating unawaited promise.
+        let userObj;
+        try { userObj = await GetDiscordObj(guid, true); }
+        catch (err) {
+            logger.warn(`Error looking up Discord user for DM`, { guid, error: `${err}` });
+            return res.status(500).json({Status: "Error", Error: `${err}`, oid: "" });
+        }
+        let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
         if (userObj !== undefined && userObj !== null && userObj.id !== "0"){
             try {
                 let did = userObj.id;
@@ -337,11 +371,17 @@ async function SendMessageUser(req, res){
 
 async function SetNicknameUser(req, res){
         let guid = NormalizeToGUID(req.params.GUID);
-        let RawData = req.body; 
-        let guild = client.guilds.fetch(global.config.Discord.Guild_Id);
+        let RawData = req.body;
         let nickname = RawData.Nickname;
-        let userObj = await GetDiscordObj(guid);
-        guild = await guild;
+        // rethrow=true + guard: a transient DB failure must return a retryable
+        // Status "Error", not a false "NotSetup".
+        let userObj;
+        try { userObj = await GetDiscordObj(guid, true); }
+        catch (err) {
+            logger.warn(`Error looking up Discord user for nickname`, { guid, error: `${err}` });
+            return res.status(500).json({Status: "Error", Error: `${err}`});
+        }
+        let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
         if (userObj !== undefined && userObj.id !== "0"){
             try {
                 if (nickname !== undefined && nickname !== ""){
@@ -373,7 +413,9 @@ async function SetNicknameUser(req, res){
 async function CheckId(req, res){
     let guid = NormalizeToGUID(req.params.GUID);
         try{
-            let dsInfo = await GetDiscordObj(guid);
+            // rethrow=true: a transient DB failure surfaces via the outer catch
+            // as Status "Error", not a false "NotFound".
+            let dsInfo = await GetDiscordObj(guid, true);
             let datetime = new Date();
             let ClientId = GetClientID(req);
             let logobj = { Log: "DiscordStatusCheck", TimeStamp: datetime, GUID: guid, SteamId: dsInfo?.steamId || null, ClientId: ClientId, Status: "Error" }
@@ -408,8 +450,9 @@ async function CheckIdHasRole(req, res) {
     };
 
     try {
-        // Use the normalized guid
-        let dsInfo = await GetDiscordObj(guid);
+        // Use the normalized guid. rethrow=true: a transient DB failure surfaces
+        // via the outer catch as Status "Error", not a false "NotFound".
+        let dsInfo = await GetDiscordObj(guid, true);
         if (dsInfo && dsInfo.id !== "0") {
             logobj.Discord = dsInfo.id;
             // Optionally set SteamId if available

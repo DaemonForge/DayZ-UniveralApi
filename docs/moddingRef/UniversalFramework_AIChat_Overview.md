@@ -71,7 +71,7 @@ For player-facing AI (like NPC dialogue), use this pattern:
 ```enforce
 // SERVER: Create chat and get notified when ready
 // Parameters: systemMessage, callbackTarget, callbackFunc, model
-autoptr UStringAIChatHandler handler = new UStringAIChatHandler("You are a friendly NPC", this, "OnNPCMessage", "gpt-4o-mini");
+autoptr UStringAIChatHandler handler = UStringAIChatHandler.CreateNew("You are a friendly NPC", this, "OnNPCMessage", "gpt-4o-mini");
 handler.NotifyOnCreated("OnChatCreated");  // Callback for creation complete
 
 void OnChatCreated(int cid, int status, string chatId, bool success) {
