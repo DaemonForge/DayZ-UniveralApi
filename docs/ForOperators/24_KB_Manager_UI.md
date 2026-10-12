@@ -82,7 +82,7 @@ After selecting a KB, click **âš™ï¸ Settings** to modify:
 - `.xml` - XML documents
 - `.json` - JSON data
 - `.pdf` - PDF documents
-- `.doc` / `.docx` - Microsoft Word documents
+- `.docx` - Microsoft Word documents (legacy `.doc` is rejected - save it as `.docx` first)
 
 4. Click **Upload**
 
@@ -113,14 +113,14 @@ For smaller content or manual entry:
 2. The document editor opens with:
    - **Document Name** input
    - **Context Hint** input
-   - **Content Editor** (syntax-highlighted)
+   - **Content Editor** (syntax-highlighted; shows the document reassembled from its chunks with the overlap removed). Re-uploading a file whose text cannot be extracted leaves the stored document untouched
 
 3. Make your changes
 4. Click **ðŸ’¾ Save**
 
 **Size Warnings:**
-- âš ï¸ **Yellow warning** at ~16,000 characters: Large document, consider splitting
-- ðŸ”´ **Red warning** at ~22,000 characters: Document may be too large
+- âš ï¸ **Yellow warning** above 6,000 characters: Large document, consider splitting
+- ðŸ”´ **Red warning** above 8,000 characters: the service splits it into overlapping chunks automatically (500-character overlap)
 
 ---
 
@@ -201,7 +201,7 @@ npc.Chat("Tell me about the great war", this, "OnResponse");
 ```bash
 # Create a chat session with KB attached
 curl -X POST https://your-server:3000/AI/Chat/Create \
-  -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
+  -H "Auth-Key: YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "Model": "gpt-4o",

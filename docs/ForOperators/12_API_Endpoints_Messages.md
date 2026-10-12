@@ -6,16 +6,20 @@ This document covers the Message Queue API endpoints for asynchronous communicat
 
 The Message Queue system provides:
 - Server-to-player messaging
-- Player-to-server messaging (when enabled)
-- FIFO (First In, First Out) or LIFO (Last In, First Out) ordering
-- Read pointers per player
-- Global queue resets
+- Player-to-server messaging (when enabled per queue)
+- FIFO (First In, First Out) or LIFO (Last In, First Out) page ordering
+- Read pointers per player and per server key
+- Global queue resets, purges and statistics
 
 **Base URL Path**: `/Messages`
 
-**MongoDB Collections**: Queue metadata and messages are stored in the database
+**MongoDB Collections**: `Messages` (the messages), `MessagesMeta` (per-queue settings), `PlayerMessagesStatus` (read pointers)
 
 **Authentication**: Varies by endpoint
+
+**Rate Limit**: `RequestLimitQuery` (default 400 per 10 seconds)
+
+**Response convention**: ordinary outcomes are HTTP 200 with a `Status`; HTTP 4xx only for auth (`401`) and malformed requests (`400`, `413`). See [Object endpoints](09_API_Endpoints_Object.md#overview).
 
 ---
 
@@ -29,19 +33,28 @@ Each queue is identified by:
 
 Example: `MyMod/Announcements`, `MyMod/PlayerRequests`
 
+Names may contain letters, digits, `_`, `-` and `.` (max 100 characters); anything else is HTTP 400 `Invalid mod or queue name`.
+
 ### Read Pointers
 
-Each player maintains a read pointer per queue:
-- Tracks what messages they've already received
-- Only messages after the pointer are returned
-- Pointer advances on each read
+Every reader keeps a pointer per queue:
+- Players: one pointer per player GUID
+- Servers: one pointer per **reader identity**. A key with a unique, non-empty `ServerAuthLabels` label uses that label (keep it unique and stable); unlabelled or duplicate-labelled keys use a per-key id (`Server:<key fingerprint>`), so rotating such a key replays the queue since the last reset once. Two DayZ servers with their own keys each receive every message once; servers sharing one key share one pointer. An install upgraded from the old label-based pointer continues from it.
+- Only messages after the pointer are returned and the pointer advances to the last message actually delivered
+- Messages become visible to readers about **2 seconds** after they are written (so concurrent writers can never be skipped)
+- `createdAt` and `resetAt` are stamped by the MongoDB server (`$$NOW`, MongoDB 4.2+), not by the service: keep the service and database clocks NTP-synced
 
 ### Queue Meta
 
 Queues have metadata that controls behavior:
-- **Order**: FIFO or LIFO
-- **AllowPlayerWrites**: Whether players can write to the queue
-- **ResetAt**: Timestamp after which all messages are considered "new"
+- **Order**: `FIFO` (default) or `LIFO`
+- **AllowPlayerWrites**: whether players can write to the queue (**default off**)
+- **ResetAt**: timestamp after which messages count; everything older is ignored
+- **Kind**: `string` or `object`, pinned by `Meta` (`Kind`) or by a server write (player writes never pin). A queue carries one kind because the mod's typed readers fail on a mixed page: a player message of the other kind is refused (`Status: "Error"`); until a queue is pinned players may write either kind
+
+### Retention
+
+`MessageRetentionDays` in `config.json` (default `0` = keep forever) puts a TTL on `Messages.createdAt`. Setting it also deletes existing messages older than the window.
 
 ---
 
@@ -49,7 +62,7 @@ Queues have metadata that controls behavior:
 
 ### POST /Messages/Read/:Mod/:Queue
 
-Read messages from a queue for the authenticated user.
+Read messages from a queue for the authenticated reader.
 
 **Authentication**: Player or Server auth
 
@@ -70,8 +83,8 @@ Read messages from a queue for the authenticated user.
 **Fields**:
 | Field | Type | Description |
 |-------|------|-------------|
-| `Limit` | number | Max messages to return. Use -1 for all, 0 to just update pointer |
-| `SkipToLatest` | number/boolean | If 1/true, skip old messages and return only latest N |
+| `Limit` | number | Max messages to return (required; HTTP 400 if not a number). `-1` = up to 1000, `0` = just move the pointer |
+| `SkipToLatest` | number/boolean | If `1`/`true` (and `Limit > 0`), return only the newest `Limit` unread messages and mark the older unread ones as read |
 
 **Response Body**:
 ```json
@@ -84,18 +97,22 @@ Read messages from a queue for the authenticated user.
 }
 ```
 
+`Messages` holds the stored `Message` values as written (strings on a string queue, objects on an object queue).
+
 **Status Values**:
 | Status | Meaning |
 |--------|---------|
 | `Success` | Messages retrieved |
-| `Empty` | No messages found |
-| `Error` | Operation failed |
+| `Empty` | No new messages (always for `Limit: 0`) |
+| `Error` | Operation failed (HTTP 500) |
 
 **Behavior**:
-- For players: Returns messages after their personal pointer, updates pointer
-- For servers: Returns messages after global reset, no pointer update
-- `Limit: 0` updates pointer to current time without returning messages ("catch up")
-- `SkipToLatest: 1` returns latest N messages regardless of read history
+- Returns unread messages after the reader's pointer (players and servers alike), then advances the pointer
+- A page is at most 1000 messages / about 4 MB; the pointer only advances past the messages shipped, so the next read continues
+- **FIFO**: oldest unread first
+- **LIFO**: the same oldest-unread page, ordered newest-first within the page. LIFO does **not** skip to the newest messages - every message is still delivered once. For "only the latest N" use `SkipToLatest`
+- `Limit: 0` moves the pointer to now without returning messages ("catch up")
+- `SkipToLatest: 1` returns the newest `Limit` unread messages and skips the rest of the unread backlog
 
 ---
 
@@ -103,9 +120,9 @@ Read messages from a queue for the authenticated user.
 
 Write a message to a queue.
 
-**Authentication**: 
+**Authentication**:
 - Server auth: Always allowed
-- Player auth: Only if `AllowPlayerWrites` is enabled for the queue
+- Player auth: Only if `AllowPlayerWrites` is enabled for the queue (default off)
 
 **URL Parameters**:
 | Parameter | Type | Description |
@@ -123,22 +140,24 @@ Write a message to a queue.
 }
 ```
 
-The `Message` field can contain any JSON data.
+`Message` is a string or a JSON object. Player messages are limited to 64 KB; server messages only by `MaxBodySize`.
 
 **Response Body**:
 ```json
 {
-  "Status": "Success",
-  "Error": ""
+  "Status": "Success"
 }
 ```
 
 **Response Codes**:
 | Code | Status | Meaning |
 |------|--------|---------|
-| 200 | Success | Message written |
-| 401 | NoAuth | Player writes not allowed for this queue |
-| 500 | Error | Write failed |
+| 200 | `Success` | Message written |
+| 200 | `NoPerms` | Player write on a queue without `AllowPlayerWrites` (`UF_UNAUTHORIZED` on the mod; was HTTP 403 in earlier builds) |
+| 200 | `Error` | Player message of the wrong kind for a pinned queue (`This queue carries string messages`) |
+| 400 | `Error` | `Message` missing; player message that is not a string/object (`null`, number, boolean, array) |
+| 413 | `Error` | Player message over 64 KB (`TooLarge`) |
+| 500 | `Error` | Write failed |
 
 ---
 
@@ -154,25 +173,26 @@ Update queue metadata/settings.
 | `Mod` | string | Mod name/namespace |
 | `Queue` | string | Queue name |
 
-**Request Body**:
+**Request Body** (`Order` and `AllowPlayerWrites` required, `Kind` optional; HTTP 400 if any is missing or invalid):
 ```json
 {
   "Order": "FIFO",
-  "AllowPlayerWrites": 1
+  "AllowPlayerWrites": 1,
+  "Kind": "object"
 }
 ```
 
 **Fields**:
 | Field | Type | Description |
 |-------|------|-------------|
-| `Order` | string | `FIFO` (oldest first) or `LIFO` (newest first) |
+| `Order` | string | `FIFO` (oldest first) or `LIFO` (newest first within each page) |
 | `AllowPlayerWrites` | number | 1 to allow, 0 to deny player writes |
+| `Kind` | string | Optional. `"string"` or `"object"` pins the message kind the queue accepts from players; `""` unpins; anything else is HTTP 400 |
 
 **Response Body**:
 ```json
 {
-  "Status": "Success",
-  "Error": ""
+  "Status": "Success"
 }
 ```
 
@@ -180,7 +200,7 @@ Update queue metadata/settings.
 
 ### POST /Messages/Reset/:Mod/:Queue
 
-Reset a queue by updating the global reset pointer. All previous messages are ignored.
+Reset a queue by moving its global reset pointer. Nothing is deleted: every reader's next read starts after the reset time.
 
 **Authentication**: Server auth only
 
@@ -194,13 +214,44 @@ Reset a queue by updating the global reset pointer. All previous messages are ig
 ```json
 {
   "Status": "Success",
-  "Error": ""
+  "Error": "",
+  "ResetAt": "2026-01-11T15:00:00.000Z"
 }
 ```
 
 After reset:
-- All players' next read will only see messages written after the reset
-- Useful for clearing old announcements or event messages
+- All readers' next read will only see messages written after the reset
+- Useful for clearing old announcements or event messages (use Purge to free storage)
+
+---
+
+### POST /Messages/Purge/:Mod/:Queue
+
+Delete messages older than a number of days from a queue.
+
+**Authentication**: Server auth only
+
+**Request Body**: `{ "OlderThanDays": 30 }` - integer between 1 and 36500; defaults to 30 when omitted; anything else is HTTP 400.
+
+**Response Body**: `{ "Status": "Success", "Error": "", "DeletedCount": 123 }`
+
+---
+
+### GET /Messages/Stats/:Mod/:Queue
+
+Queue statistics.
+
+**Authentication**: Server auth only
+
+**Response Body**:
+```json
+{
+  "Status": "Success",
+  "Error": "",
+  "Stats": { "count": 42, "oldestMessage": "2026-01-01T00:00:00.000Z", "newestMessage": "2026-01-11T15:00:00.000Z" },
+  "Meta": { "order": "FIFO", "allowPlayerWrites": false, "kind": "", "resetAt": "1970-01-01T00:00:00.000Z" }
+}
+```
 
 ---
 
@@ -229,7 +280,7 @@ POST /Messages/Read/ServerCore/Announcements
 ### Admin Request System
 
 ```json
-// Enable player writes
+// Enable player writes (off by default)
 POST /Messages/Meta/AdminTools/Requests
 {
   "Order": "FIFO",
@@ -294,17 +345,17 @@ POST /Messages/Write/DailyMod/DailyMessages
 
 1. **Use descriptive names**: `Announcements`, `AdminRequests`, `EventNotifications`
 2. **Separate by purpose**: Don't mix admin messages with player notifications
-3. **One queue per message type**: Easier to manage and reset
+3. **One queue per message type**: Easier to manage and reset, and a queue carries only one message kind
 4. **Avoid special characters**: Stick to alphanumeric and underscores
 
 ---
 
 ## Performance Considerations
 
-1. **Limit messages returned**: Use `Limit` parameter to avoid large responses
-2. **Clean up old queues**: Use `Reset` periodically for high-volume queues
+1. **Limit messages returned**: Use `Limit` to avoid large responses (a page never exceeds 1000 messages / ~4 MB anyway)
+2. **Clean up old queues**: Use `Purge` (or `MessageRetentionDays`) for high-volume queues; `Reset` only moves the pointer
 3. **Use SkipToLatest for joining players**: Avoid flooding new players with old messages
-4. **LIFO for latest-only needs**: Use LIFO order when only recent messages matter
+4. **LIFO only changes the order within a page**: it does not skip old messages; use `SkipToLatest` when only recent messages matter
 
 ---
 
@@ -319,11 +370,17 @@ POST /Messages/Write/DailyMod/DailyMessages
 ```
 
 **Common Errors**:
-| Error | Cause |
-|-------|-------|
-| `Invalid mod or queue name` | Name contains invalid characters |
-| `Invalid limit value` | Limit is not a valid number |
-| Player writes not allowed | `AllowPlayerWrites` is 0 for this queue |
+| Error | HTTP | Cause |
+|-------|------|-------|
+| `Invalid mod or queue name` | 400 | Name contains invalid characters or is longer than 100 chars |
+| `Invalid limit value` | 400 | `Limit` is not a number |
+| `Missing message field` | 400 | Write without `Message` |
+| `Message must be a string or an object` | 400 | Player wrote an unsupported JSON type |
+| `This queue carries object messages` | 200 (`Error`) | Player message kind differs from the queue's pinned kind |
+| `TooLarge` | 413 | Player message over 64 KB |
+| `Missing order field` / `Missing allowPlayerWrites field` | 400 | Meta without both fields |
+| `Invalid Kind value. Must be 'string', 'object' or ''.` | 400 | Meta `Kind` is not `string`, `object` or `""` |
+| `Player writes are not allowed for this Queue` | 200 (`NoPerms`) | `AllowPlayerWrites` is 0 for this queue |
 
 ## Tags
 `operators`, `api`, `endpoints`, `messages`, `queues`, `reference`, `doc-usage`

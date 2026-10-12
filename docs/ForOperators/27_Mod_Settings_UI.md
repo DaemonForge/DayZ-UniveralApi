@@ -122,8 +122,8 @@ When a mod template attempts to save settings, the Mod Settings UI presents a **
 ## Security
 
 - All REST endpoints require **server auth** (the same auth-key used by the DayZ server)
-- Templates run in a **sandboxed iframe** with `allow-scripts allow-forms` only — no access to the parent window DOM, no network requests, no navigation
-- Templates communicate with the host exclusively through `postMessage`, which the renderer validates before forwarding to IPC
+- Templates run in a **sandboxed iframe** with `allow-scripts allow-forms` only: no access to the parent window DOM and no top-level navigation. The window blocks navigation (its own frame included, except to other blob: documents) and new windows, and the page CSP (default-src/connect-src 'self', inherited by the blob: frame) stops a template from fetching or loading remote resources - a template therefore cannot exfiltrate what it reads
+- Templates communicate with the host exclusively through `postMessage`. The renderer checks only the message type; a template can **load any global** (any mod's) without confirmation and request a save of any global - the confirmation modal is the only gate on writes. Treat a Mod Settings template like the mod that registered it: it already holds server auth
 - Template size is capped at **2MB**
 
 ---

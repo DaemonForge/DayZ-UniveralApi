@@ -127,6 +127,8 @@ The UF Server Service connects to MongoDB using a connection string in `config.j
 }
 ```
 
+A database created by V1 (Universal API) can be reused; the service migrates it on first boot - see [Upgrading from V1](01_Installation.md#upgrading-from-v1-universal-api). Back it up first.
+
 ### Connection String Formats
 
 **Local MongoDB (default):**
@@ -229,10 +231,11 @@ Stores mod-specific object data (bases, storage, custom items, etc.)
 | `_id` | MongoDB document ID |
 | `ObjectId` | Custom object identifier |
 | `Mod` | Mod name that owns this data |
-| `data` | The actual object data (JSON) |
+| `data` | The actual object data (JSON). V1 stored it as `Data`; renamed once at boot |
+| `AllowedPlayers`, `AccessRules` | Secure Objects access control (only on objects saved with SecureSave/SetAccess) |
 
 **Indexes:**
-- `{ ObjectId: 1, Mod: 1 }` - Compound index for fast lookups
+- `{ ObjectId: 1, Mod: 1 }` unique
 
 ### Players
 
@@ -241,43 +244,16 @@ Stores player data and Discord linking information
 | Field | Description |
 |-------|-------------|
 | `_id` | MongoDB document ID |
-| `GUID` | Player's Steam GUID (normalized) |
-| `AUTH` | Current authentication token |
-| `Discord` | Discord linking information |
+| `GUID` | Player's GUID (SHA-256 of the SteamID64, base64url) |
+| `AUTH` | Last player token issued |
+| `Discord` | Discord link: `{ id, username, globalName, avatar }` |
+| `Public` | Public per-mod data: `Public.<ModName>` |
 | `[ModName]` | Per-mod player data |
 
 **Indexes:**
-- `{ GUID: 1 }` - Fast player lookup
-
-### Globals
-
-Stores global server variables and mod configurations.
-
-| Field | Description |
-|-------|-------------|
-| `_id` | MongoDB document ID |
-| `Key` | Global variable name |
-| `Mod` | Mod name that owns this variable |
-| `Value` | The stored value |
-
-### Messages
-
-Stores in-game and Discord messages for the messaging system.
-
-| Field | Description |
-|-------|-------------|
-| `_id` | MongoDB document ID |
-| `channel` | Message channel/scope |
-| `content` | Message content |
-| `author` | Sender information |
-
-### AI Collections
-
-- **Chats**: Stores OpenAI chat session history
-- **Assistants**: configuration for AI assistants
-- **Threads**: OpenAI thread IDs and state
-
-- `{ GUID: 1, AUTH: 1 }` - Auth token validation
+- `{ GUID: 1 }` unique
+- `{ GUID: 1, AUTH: 1 }`
+- `{ "Discord.id": 1 }` unique, partial (documents where `Discord.id` is a string)
 
 ### Globals
 
@@ -290,26 +266,31 @@ Stores global mod state (server-wide data)
 | `Data` | Global data object |
 
 **Indexes:**
-- `{ Mod: 1 }` - Fast mod lookup
+- `{ Mod: 1 }` unique (the `/Status` health check writes the `UniversalApiStatus` document here)
 
-### Messages
+### Messages / MessagesMeta / PlayerMessagesStatus
 
-Stores message queue data
+Message queue data: the messages, per-queue settings (`order`, `allowPlayerWrites`, `resetAt`, `kind`) and per-reader pointers.
 
-| Field | Description |
+| Field (Messages) | Description |
 |-------|-------------|
 | `_id` | MongoDB document ID |
 | `Mod` | Mod name |
 | `Queue` | Queue name |
-| `content` | Message content |
+| `Message` | Message content (string or object) |
 | `createdAt` | Timestamp |
 
 **Indexes:**
-- `{ Mod: 1, Queue: 1, createdAt: 1 }` - Efficient queue queries
+- `Messages { Mod: 1, Queue: 1, createdAt: 1, _id: 1 }` (the legacy 3-key index is dropped), plus a TTL on `createdAt` when `MessageRetentionDays > 0`
+- `MessagesMeta { Mod: 1, Queue: 1 }` unique, `PlayerMessagesStatus { Mod: 1, Queue: 1, playerGuid: 1 }` unique (legacy duplicates are collapsed at boot)
+
+### Logs
+
+`/Logger` entries (`ServerId`, `LoggedDateTime`, `ClientId`, `ClientType` + the posted fields). Index on `LoggedDateTime`, as a TTL when `LogRetentionDays > 0`.
 
 ### Chats / ChatSummaries / Threads
 
-Store AI chat sessions (messages embedded), chat/thread summaries, and OpenAI assistant threads (if AI features are used). `Chats`, `ChatSummaries`, and `Threads` each carry a `Mod` field used by the per-mod data purge (a summary copies its parent's `Mod` at creation). Documents created before the `Mod` field was added (or without a mod name passed at creation) are not purgeable per-mod — remove them by date instead (see Cleaning Old Data below).
+Store AI chat sessions (messages embedded), chat/thread summaries, and the stored (retired) OpenAI assistant threads. `Chats`, `ChatSummaries`, and `Threads` each carry a `Mod` field used by the per-mod data purge (a summary copies its parent's `Mod` at creation). Documents created before the `Mod` field was added (or without a mod name passed at creation) are not purgeable per-mod - remove them by date instead (see Cleaning Old Data below). Indexes: `Chats { Mod }`, `{ ChatId }`, `{ "Messages.MessageId" }`; `ChatSummaries { Mod }`, `{ SummaryId }`, a partial unique `{ ChatId }` over `Status: "Pending"`; `Threads { Mod }`; TTLs on `Chats.lastUpdated` and `ChatSummaries.createdAt` when `ChatRetentionDays > 0`. `ttsJobs` (TTS jobs) expire after 24 h.
 
 ---
 
@@ -317,12 +298,11 @@ Store AI chat sessions (messages embedded), chat/thread summaries, and OpenAI as
 
 ### Index Creation
 
-UF Service automatically creates indexes on first run when `CreateIndexes: true` in config. After successful creation, it sets this to `false`.
+UF Service verifies every index listed above on **every boot** (idempotent; nothing is rebuilt once it exists) and logs `Database indexes verified` or `Database indexes verified with N failure(s)`. Set `"SkipIndexCreation": true` to opt out. The legacy `CreateIndexes` key is ignored.
 
-To manually trigger index creation:
-1. Set `"CreateIndexes": true` in config.json
-2. Restart UF Service
-3. Check logs for "Successfully Created Indexes"
+If a unique index cannot be built because of duplicate rows, the service logs `Could not create UNIQUE index on <name>; falling back to a non-unique index` and keeps running. Remove the duplicates (and drop the non-unique index it created), then restart.
+
+Retention TTLs (`LogRetentionDays`, `MessageRetentionDays`, `ChatRetentionDays`) are applied here too, as indexes named `uf_retention`; a changed value is updated in place with `collMod`. With a retention of `0` the service removes only its own `uf_retention` index: an auto-delete (TTL) index you created by hand under another name is kept. Index builds and the V1 migration run on a separate maintenance connection without the 25 s limit that game requests get. A TTL deletes **existing** documents older than the window, not only new ones.
 
 ### Monitoring Database Size
 
@@ -340,6 +320,8 @@ db.Globals.stats().size
 ```
 
 ### Cleaning Old Data
+
+Prefer the retention settings in `config.json` (`LogRetentionDays`, `MessageRetentionDays`, `ChatRetentionDays`) and `POST /Messages/Purge/:Mod/:Queue`; the manual commands below do the same by hand.
 
 **Remove old AI chat sessions (older than 30 days):**
 ```javascript

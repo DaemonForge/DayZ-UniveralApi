@@ -6,7 +6,7 @@ The Knowledge Base (KB) system enhances AI Chat agents with contextual document 
 
 ## Key Features
 
-- **Vector Search**: Uses OpenAI's `text-embedding-3-large` model for semantic similarity search
+- **Vector Search**: Embeddings from `OpenAIApi.EmbeddingModel` (default `text-embedding-3-large`), compared in the service with cosine similarity - works on any MongoDB
 - **Automatic Tool Injection**: KB search tool is automatically available to the AI
 - **Shorter Answers**: Optional AI-powered excerpt extraction for concise responses
 - **Document Chunking**: Large documents are automatically split with overlap for better retrieval
@@ -220,8 +220,7 @@ POST /KB/my_kb/documents/text
 | `.json` | application/json | JSON files |
 | `.xml` | application/xml | XML files |
 | `.pdf` | application/pdf | PDF documents |
-| `.doc` | application/msword | Word (legacy) |
-| `.docx` | application/vnd.openxmlformats... | Word (modern) |
+| `.docx` | application/vnd.openxmlformats... | Word (modern). Legacy `.doc` is rejected - save as `.docx` |
 
 ### Document Chunking
 
@@ -229,11 +228,11 @@ Large documents are automatically split into chunks for better retrieval:
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `RECOMMENDED_CHUNK_SIZE` | 16,000 chars | Warning threshold |
-| `MAX_CHUNK_SIZE` | 22,000 chars | Auto-split threshold |
-| `OVERLAP_SIZE` | 1,200 chars | Overlap between chunks |
+| `RECOMMENDED_CHUNK_SIZE` | 6,000 chars | Warning threshold |
+| `MAX_CHUNK_SIZE` | 8,000 chars | Auto-split threshold |
+| `OVERLAP_SIZE` | 500 chars | Overlap between chunks |
 
-Documents under 22,000 characters are stored as a single chunk. Larger documents are split at natural break points (paragraphs, sentences, words) with overlap to preserve context.
+Documents under 8,000 characters are stored as a single chunk. Larger documents are split at natural break points (paragraphs, sentences, words) with overlap to preserve context.
 
 ---
 
@@ -241,9 +240,9 @@ Documents under 22,000 characters are stored as a single chunk. Larger documents
 
 ### How It Works
 
-1. **Embedding Generation**: When a document is uploaded, the service generates embeddings using `text-embedding-3-large` (3072 dimensions)
+1. **Embedding Generation**: When a document is uploaded, the service generates embeddings with `OpenAIApi.EmbeddingModel` (default `text-embedding-3-large`, 3072 dimensions) in batches of 32 chunks; each chunk records the model it was embedded with
 2. **Query Embedding**: When the AI searches, the query is also embedded
-3. **Cosine Similarity**: MongoDB Atlas performs vector search to find semantically similar content
+3. **Cosine Similarity**: the service loads the current-model chunk vectors of that KB and ranks them by cosine similarity in-process - no Atlas Search or `$vectorSearch` index is involved
 4. **Deduplication**: Results are deduplicated by document ID, keeping the highest-scoring chunk
 
 ### Search Parameters
@@ -259,7 +258,7 @@ POST /KB/my_kb/search
 
 ### Fallback to Text Search
 
-If vector search fails (e.g., index not available), the service automatically falls back to MongoDB's text search.
+If the embedding call fails, the vector path throws, or no chunk embedded with the current model matches, the service automatically falls back to MongoDB's text search (text index, then a regex scan).
 
 ---
 
@@ -444,18 +443,14 @@ Both SDK and service include debug logging for KB operations:
 
 ### Embedding Model
 
-- **Model**: `text-embedding-3-large`
-- **Dimensions**: 3072
-- **Similarity**: Cosine
+- **Model**: `OpenAIApi.EmbeddingModel`, default `text-embedding-3-large` (3072 dimensions); other models have other dimensions
+- **Similarity**: Cosine, computed in the service
+- Changing the model makes existing embeddings stale: search ignores chunks embedded with another model until they are regenerated (KB Manager "regenerate", or `POST /KB/:kbId/regenerate-embeddings`)
+- Excerpt extraction ("shorter answers") uses the KB's `extractModel`, default `gpt-5-mini` on OpenAI or `OpenAIApi.DefaultModel` on a compatible provider
 
 ### MongoDB Requirements
 
-For vector search, you need:
-- MongoDB Atlas (M10+ cluster)
-- Atlas Search enabled
-- Vector search index created (auto-created by service)
-
-If vector search is unavailable, the service falls back to text search.
+Any MongoDB the service supports (self-hosted 4.4+, tested on 8.x, or Atlas of any tier). No Atlas Search, no vector index: the service stores the embedding array on each chunk and ranks in-process. A text index is created for the fallback search.
 
 ### Search Limits
 

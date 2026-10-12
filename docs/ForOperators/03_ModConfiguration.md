@@ -378,19 +378,19 @@ The mod communicates with these UF Service endpoints:
 |----------|--------|---------|
 | `/Discord/AddRole` | POST | Add role to player |
 | `/Discord/RemoveRole` | POST | Remove role from player |
-| `/Discord/UserSend` | POST | Send DM to player |
-| `/Discord/ChannelSend` | POST | Send to channel |
-| `/Discord/GetUserInfo` | POST | Get Discord user details |
+| `/Discord/Send/:GUID` | POST | Send DM to player |
+| `/Discord/Channel/Send/:ChannelID` | POST | Send to channel |
+| `/Discord/Get/:GUID` | POST | Get Discord user details |
 
 ### AI Endpoints
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/AI/Chat/Create` | POST | Create chat session |
-| `/AI/Chat/Send` | POST | Send message |
-| `/AI/Chat/Poll` | POST | Check for response |
-| `/TTS/Speak` | POST | Generate speech audio |
-| `/Images/Generate` | POST | Generate AI image |
+| `/AI/Chat/Send/:ChatId` | POST | Send message (async) |
+| `/AI/Chat/MessageStatus/:ChatId/:MessageId` | POST | Poll for the reply |
+| `/TTS/Generate/:VoiceID` | POST | Generate speech audio |
+| `/Images/Download` | POST | Convert an image URL to DDS (server key) |
 
 ### Utility Endpoints
 

@@ -22,7 +22,7 @@ class UTTSMessage extends UFObject_Base {
 
 ## API Endpoint Methods
 
-Access via `UF().Api()`:
+Access via `UF().api()`:
 
 ```enforce
 // Generate TTS audio (returns audio ID in callback)
@@ -44,19 +44,19 @@ int TTSPlay(string ttsId);
 ```enforce
 // Generate TTS
 UTTSMessage msg = new UTTSMessage("Hello survivor!");
-UF().Api().TTSGenerate(UTTSVoice.ALLOY, msg, this, "OnTTSGenerated");
+UF().api().TTSGenerate(UTTSVoice.ALLOY, msg, this, "OnTTSGenerated");
 
 void OnTTSGenerated(int cid, int status, string audioId, string result) {
     if (status == UF_SUCCESS) {
         // Audio ID ready - poll status or download
-        UF().Api().TTSStatus(audioId, this, "OnTTSStatus");
+        UF().api().TTSStatus(audioId, this, "OnTTSStatus");
     }
 }
 
 void OnTTSStatus(int cid, int status, string oid, string statusText) {
     if (status == UF_SUCCESS) {
         // Ready to download
-        UF().Api().TTSDownload(oid, this, "OnTTSDownloaded");
+        UF().api().TTSDownload(oid, this, "OnTTSDownloaded");
     }
 }
 
@@ -112,8 +112,8 @@ Checks if TTS generation is complete.
 
 ```enforce
 void OnTTSStatus(int cid, int status, string oid, string statusText) {
-    // status: UF_SUCCESS (ready), UF_NOTFOUND, UF_EMPTY, UF_ERROR
-    // statusText: "Success", "NotFound", "Empty", "Error"
+    // status: UF_SUCCESS (ready), UF_AI_PENDING (still generating - poll again), UF_NOTFOUND, UF_EMPTY, UF_ERROR
+    // statusText: "Success", "Pending", "NotFound", "Empty", "Error"
 }
 ```
 

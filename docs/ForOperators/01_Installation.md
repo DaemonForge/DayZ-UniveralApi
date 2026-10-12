@@ -488,16 +488,16 @@ curl -k https://your-server:443/Status
 | `Status` | "Success" when service is running |
 | `Error` | "NoAuth" when called without token (normal) |
 | `Version` | Service version (e.g., "2.0.0") |
-| `Discord` | "Disabled", "Online", or "Offline" |
-| `OpenAI` | "Disabled", "Pending", or "Ready" |
+| `Discord` | "Disabled", "Pending", "Online", "Disconnected" or "Error" |
+| `OpenAI` | "Disabled", "Pending", "Online" or "Error" |
 
 **Authenticated health check:**
 
 ```bash
-curl -k -H "Authorization: Bearer YOUR_SERVER_AUTH_TOKEN" https://your-server:443/Status
+curl -k -H "Auth-Key: YOUR_SERVER_AUTH_TOKEN" https://your-server:443/Status
 ```
 
-This returns `"Error": "Ok"` instead of `"NoAuth"` when authentication succeeds.
+This returns `"Error": "noerror"` instead of `"NoAuth"` when authentication succeeds.
 
 ---
 
@@ -528,7 +528,21 @@ This returns `"Error": "Ok"` instead of `"NoAuth"` when authentication succeeds.
    sudo systemctl start ufserverservice
    ```
 
-**Note:** Configuration files are preserved during upgrades. Check the release notes for any configuration changes required.
+**Note:** Configuration files are preserved during upgrades (the service only adds missing keys; it never regenerates an existing `config.json`). Read [Release Notes - V2 audit](../RELEASE_NOTES_v2_audit.md) before upgrading: several defaults changed (`cpuCount`, `Restrict_Sign_Up_Countries`, message-queue player writes, Steam sign-in on Discord linking, log retention).
+
+### Upgrading from V1 (Universal API)
+
+V2 can be pointed at the database the V1 `DayZWebService` used (default name `DayZ` in both). Keep `DBServer`/`DB` and your `ServerAuth` keys in `config.json`; everything else about the file is handled as described above.
+
+**Back up the database first** (`mongodump --db DayZ`, see [Backup & Recovery](17_Backup_Recovery.md)). On its first boot against a V1 database the service:
+
+1. Renames the V1 object body field `Objects.Data` to `data` (one-time, logged as `Migrated N V1 object document(s) to the V2 field layout`). Without this every V1 object would look empty and the mod would save defaults over it.
+2. Builds the V2 unique indexes (`Players.GUID`, `Objects {ObjectId, Mod}`, `Globals.Mod`, ...). Duplicate rows block a unique index; the service then logs `Could not create UNIQUE index ... falling back to a non-unique index` and keeps running - de-duplicate and restart to enforce it. Legacy duplicate `PlayerMessagesStatus`/`MessagesMeta` rows are collapsed automatically.
+3. Applies the retention settings. `LogRetentionDays` defaults to `0` (keep) for an existing `config.json`, so old `/Logger` rows survive; if you set it, rows older than the window are deleted shortly after boot.
+
+Not carried over: V1 **public player values** (`PublicSave`) were stored as bare strings; V2 returns them as a bare JSON string the V2 mod cannot parse. Re-save them with `PublicSave` (see [Player endpoints](10_API_Endpoints_Player.md#post-playerpublicloadguidmod)).
+
+Mod side: V1 game servers cannot talk to V2 - update `@UFramework` on every DayZ server at the same time.
 
 ---
 

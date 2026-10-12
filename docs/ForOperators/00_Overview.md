@@ -191,7 +191,7 @@ Plan your installation during server downtime and communicate with your players 
 6. **Configure the mod** - Edit `$profile/UF/UFramework.json`
 7. **Start your DayZ server** - Players can now connect
 
-See [Installation Guide](01_Installation.md) for detailed step-by-step instructions.
+See [Installation Guide](01_Installation.md) for detailed step-by-step instructions. Coming from V1 (Universal API)? See [Upgrading from V1](01_Installation.md#upgrading-from-v1-universal-api) and the [Release Notes](../RELEASE_NOTES_v2_audit.md).
 
 ---
 
@@ -204,15 +204,17 @@ See [Installation Guide](01_Installation.md) for detailed step-by-step instructi
 | `/Player/*` | Player database operations | Server/Player |
 | `/Globals/*` | Global state operations | Server/Player |
 | `/Messages/*` | Message queue operations | Server/Player |
-| `/Discord/*` | Discord integration | Server |
-| `/AI/Chat/*` | AI Chat sessions | Server |
-| `/TTS/*` | Text-to-Speech | Server |
-| `/Images/*` | Image generation | Server |
+| `/Discord/*` | Discord integration | Server (some reads: Player; `/Check`, `/CheckRole`: none) |
+| `/AI/Chat/*` | AI Chat sessions | Server (Send/Read/poll: Player) |
+| `/AI/Assistant/*` | Retired OpenAI Assistants routes (answer `NotSetup`) | Server/Player |
+| `/TTS/*` | Text-to-Speech | Server/Player |
+| `/Images/*` | DDS texture conversion (URL download, Discord avatars) | Server (avatars: Player) |
 | `/KB/*` | Knowledge Bases | Server |
 | `/Logger/*` | Log ingestion | Server/Player |
 | `/Random` | Quantum random numbers | Server/Player |
-| `/Crypto/*` | Cryptographic operations | Server/Player |
+| `/Crypto/*` | Cryptocurrency / currency rates | Server/Player |
 | `/ServerQuery/*` | DayZ server status | Server/Player |
+| `/Translate` | Microsoft Translator pass-through | Server/Player |
 | `/GetAuth/*` | Player token generation | Server |
 
 ---

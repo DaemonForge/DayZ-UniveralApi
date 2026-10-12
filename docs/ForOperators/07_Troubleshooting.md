@@ -375,11 +375,7 @@ If AI responses are being blocked:
 2. Database indexes exist
 3. Connection pooling is working
 
-**Force index creation:**
-```json
-{ "CreateIndexes": true }
-```
-Restart service, then set back to false.
+**Index creation:** indexes are verified on every boot (`Database indexes verified` in the log) unless `"SkipIndexCreation": true` is set. The legacy `CreateIndexes` key does nothing. A `Could not create UNIQUE index` warning means duplicate rows exist; de-duplicate and restart.
 
 ### High Memory Usage
 
@@ -541,7 +537,7 @@ ss -tlnp | grep 443
 curl -k https://localhost:443/Status
 
 # Authenticated test
-curl -k -H "Authorization: Bearer YOUR_TOKEN" https://localhost:443/Status
+curl -k -H "Auth-Key: YOUR_TOKEN" https://localhost:443/Status
 
 # Check service logs
 journalctl -u ufserverservice --since "1 hour ago"
@@ -639,17 +635,18 @@ ss -s
 
 | Code | Name | Framework Meaning |
 |------|------|------------------|
-| `200` | OK | Request successful, data returned |
-| `201` | Created | New record created |
-| `204` | No Content | No auth token OR object not found |
-| `205` | Reset Content | Object not found in database |
-| `206` | Partial Content | Duplicate key (record exists) |
-| `207` | Multi-Status | Bad query format |
-| `400` | Bad Request | Malformed request body |
-| `404` | Not Found | Endpoint not found |
+| `200` | OK | Every ordinary outcome; read the `Status` field (`Success`, `Empty`, `NotFound`, `NoPerms`, `NotSetup`, `Pending`, `Wait`, `Error`) |
+| `400` | Bad Request | Malformed request body, invalid Query JSON, reserved mod name |
+| `401` | Unauthorized | Missing/invalid `Auth-Key` or expired player token (the mod renews its token) |
+| `403` | Forbidden | `/ServerQuery` from a player token against a private address |
+| `404` | Not Found | `/KB/*` only (and `/Images/Discord` without a linked avatar) |
+| `413` | Payload Too Large | Body over the caller's tier (64 KB anonymous / 1 MB player / `MaxBodySize` server) |
 | `429` | Too Many Requests | Rate limit exceeded |
-| `500` | Internal Server Error | Unhandled server error |
-| `501` | Not Implemented | Bad URL path |
+| `500` | Internal Server Error | Database or unhandled error (`{ "Status": "Error" }`) |
+| `501` | Not Implemented | Unknown URL path (`Requested bad URL`), or `/AI/*` while OpenAI is disabled |
+| `503` | Service Unavailable | `/AI/*` while the OpenAI boot check is still running |
+
+See [Error Codes Reference](22_Error_Codes_Reference.md#http-status-codes) for the mapping to mod callback codes.
 
 ---
 

@@ -70,7 +70,7 @@ class UDiscordEmbed extends UFObject_Base {
     string url;
     string description;
     int color;           // Hex color as integer (e.g., 0xFF5500)
-    autoptr array<autoptr UDiscordField> embeds;  // Fields array
+    autoptr array<autoptr UDiscordField> fields;  // Fields array
     autoptr UDiscordImage thumbnail;
     autoptr UDiscordImage image;
     autoptr UDiscordFooter footer;
@@ -91,11 +91,11 @@ embed.author.name = "DayZ Server";
 embed.author.icon_url = "https://example.com/icon.png";
 
 // Add fields
-embed.embeds = new array<autoptr UDiscordField>;
-embed.embeds.Insert(new UDiscordField());
-embed.embeds.Get(0).name = "Location";
-embed.embeds.Get(0).value = "NWAF";
-embed.embeds.Get(0).inline = true;
+embed.fields = new array<autoptr UDiscordField>;
+embed.fields.Insert(new UDiscordField());
+embed.fields.Get(0).name = "Location";
+embed.fields.Get(0).value = "NWAF";
+embed.fields.Get(0).inline = true;
 
 // Add footer
 embed.footer = new UDiscordFooter("Server Time", "");
@@ -126,7 +126,7 @@ embed.title = "Player Join";
 embed.description = "Welcome!";
 msg.embeds.Insert(embed);
 
-UF().ds().ChannelSendEmbed("channelId", msg);
+UF().ds().ChannelSendEmbed("channelId", embed); // takes the UDiscordEmbed; a UDiscordObject is a webhook payload (UFramework.DiscordObject)
 ```
 
 ## UDiscordBasicMessage
@@ -223,7 +223,7 @@ class UChannelCreateOptions extends UChannelOptions {
 class UChannelUpdateOptions extends UChannelOptions {
     string name;   // New channel name
     
-    void UChannelOptions(string reason, string name, string topic = "");
+    void UChannelUpdateOptions(string reason = "", string name = "", string topic = "");  // constructor
 }
 ```
 
@@ -282,33 +282,33 @@ void SendKillFeed(string killer, string victim, string weapon) {
     embed.author = new UDiscordAuthor();
     embed.author.name = "DayZ Server";
     
-    embed.embeds = new array<autoptr UDiscordField>;
+    embed.fields = new array<autoptr UDiscordField>;
     
     autoptr UDiscordField f1 = new UDiscordField();
     f1.name = "Killer";
     f1.value = killer;
     f1.inline = true;
-    embed.embeds.Insert(f1);
+    embed.fields.Insert(f1);
     
     autoptr UDiscordField f2 = new UDiscordField();
     f2.name = "Victim";
     f2.value = victim;
     f2.inline = true;
-    embed.embeds.Insert(f2);
+    embed.fields.Insert(f2);
     
     autoptr UDiscordField f3 = new UDiscordField();
     f3.name = "Weapon";
     f3.value = weapon;
     f3.inline = false;
-    embed.embeds.Insert(f3);
+    embed.fields.Insert(f3);
     
-    embed.footer = new UDiscordFooter(UUtil.GetTimestamp(), "");
+    embed.footer = new UDiscordFooter(UUtil.GetTimeStamp(), "");
     
     UDiscordObject msg = new UDiscordObject();
     msg.embeds = new array<autoptr UDiscordEmbed>;
     msg.embeds.Insert(embed);
     
-    UF().ds().ChannelSendEmbed("killfeed-channel-id", msg);
+    UF().ds().ChannelSendEmbed("killfeed-channel-id", embed); // ChannelSendEmbed takes the UDiscordEmbed, not the webhook payload
 }
 ```
 

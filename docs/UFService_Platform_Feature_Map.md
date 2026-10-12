@@ -18,7 +18,7 @@
 |----------|----------------------|--------------------|-----------------------|
 | GUI & Management | 7 windows + system tray | 0 (headless) | Complete GUI absent on Linux |
 | MongoDB Setup | Auto-detect + auto-install | Manual prerequisite | Operator must install MongoDB themselves on Linux |
-| Clustering | Disabled (single process) | Enabled when `cpuCount > 1` | Performance scaling available only on Linux |
+| Clustering | Disabled (Electron is always single process) | Enabled when `cpuCount > 1` (default 1; `0` = all cores) | Any headless `bin.js` start can cluster; the desktop app cannot |
 | Tunnel Management | GUI start/stop/status in tray & settings | Config-driven auto-start + update checks | Auto-start parity; no GUI on Linux (expected) |
 | Image Conversion | `texconv.exe` bundled | Bundled `magick` binary (ImageMagick), extracted at runtime | Different DDS backends, both bundled |
 | Audio (TTS/FFmpeg) | `ffmpeg.exe` bundled in installer | Bundled `ffmpeg` binary, extracted at runtime | Both self-contained |
@@ -96,7 +96,7 @@ The Express server is the shared backbone. Both platforms run this identically *
 
 | Aspect | Windows | Linux | Impact |
 |--------|---------|-------|--------|
-| **Clustering** | `!isElectron` → **disabled** (single process) | Enabled when `cpuCount > 1` via `os.cpus().length` or config | **Linux can scale across CPU cores; Windows cannot** |
+| **Clustering** | `!isElectron` → **disabled** (single process) | Enabled when `cpuCount > 1` (config; absent = 1, `0`/negative = `os.cpus().length`) | **Headless starts can scale across CPU cores; the Electron app cannot** |
 | **Let's Encrypt** | Works, but localhost status checks conflict with Greenlock (suppressed) | Works cleanly | Minor — Greenlock suppresses localhost INVALID_HOSTNAME errors on Windows |
 | **Version check** | `CheckRecentVersion()` in master or single-process mode | Same | Parity |
 | **Index creation** | `CheckIndexes()` after 1s delay | Same | Parity |
@@ -118,7 +118,7 @@ The Express server is the shared backbone. Both platforms run this identically *
 | `/Crypto` | `controllers/crypto.js` | Parity |
 | `/Messages` | `controllers/messages.js` | Parity |
 | `/AI/Chat` | `controllers/aiChat.js` | Parity |
-| `/AI/Assistant` | `controllers/aiAssistant.js` | Parity |
+| `/AI/Assistant` | `controllers/aiAssistant.js` | Parity (Create/CreateThread/Send/FunctionReturn retired with the OpenAI Assistants API on 2026-08-26; answer `NotSetup`) |
 | `/TTS` | `controllers/tts.js` | **FFmpeg differences** (see Section 7) |
 | `/Images` | `controllers/images.js` | **DDS conversion differences** (see Section 8) |
 | `/KB` | `controllers/kb.js` | Parity |
@@ -215,7 +215,6 @@ If the bundled binary is somehow missing and system FFmpeg is also unavailable, 
 
 | Endpoint | Function |
 |----------|----------|
-| `POST /Images/Generate` | Convert PNG URL → DDS base64 (async job) |
 | `POST /Images/Download` | Convert PNG URL → DDS base64 (sync) |
 | `POST /Images/Discord/:GUID` | Discord avatar → DDS base64 |
 
@@ -231,8 +230,8 @@ The `pkg:linux` build now copies `bin/magick` alongside the service binary. At r
 
 | Aspect | Windows (Electron) | Linux (pkg/headless) | Impact |
 |--------|-------------------|---------------------|--------|
-| Cluster mode | **Disabled** (`!isElectron` guard) | **Enabled** when `cpuCount > 1` | Linux can fork worker processes for better throughput |
-| Worker restart | N/A | Auto-restart on crash | Improved resilience on Linux |
+| Cluster mode | **Disabled** (`!isElectron` guard) | **Enabled** when `cpuCount > 1` (default 1) | Headless starts can fork worker processes for better throughput |
+| Worker restart | N/A | Auto-restart on crash with exponential backoff (1 s to 30 s), never during shutdown | Improved resilience on Linux |
 | True Random pool | Single-process quantum pool | Master collects & distributes to workers via IPC | Different pool management architecture |
 
 ---
@@ -362,7 +361,7 @@ All 7 view HTMLs and 7 renderer JS files are **Electron-only**. The `templates/`
 | REST API (all 16 route groups) | ✅ | ✅ | None |
 | MongoDB connection & CRUD | ✅ | ✅ | None |
 | Discord bot | ✅ | ✅ | None |
-| OpenAI Chat/Assistant | ✅ | ✅ | None |
+| OpenAI Chat (Assistants routes retired upstream) | ✅ | ✅ | None |
 | Knowledge Base + Embeddings | ✅ | ✅ (API-only) | **Low** — no management GUI |
 | Server Query (gamedig) | ✅ | ✅ | None |
 | Let's Encrypt SSL | ✅ | ✅ | None |

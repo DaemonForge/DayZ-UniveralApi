@@ -121,7 +121,14 @@ export UF_SAVE_PATH=/path/to/data/
 | `Blacklisted` | Player has a blacklisted role | "You cannot link with your current Discord role" |
 | `NotSetup` | Discord integration not configured | "Discord integration is not available" |
 | `BadURL` | Invalid linking URL | "Invalid link - please try again from in-game" |
-| `ValidationError` | Geographic/IP validation failed | "Unable to verify your connection" |
+| `ValidationError` | IP geolocation failed or a proxy/hosting address was used (`Restrict_Sign_Up`) | "Unable to verify your connection" |
+| `Restricted` | Refused by `Restrict_Sign_Up_Countries` | "Sign-up is not available in your region" |
+| `Steam` | Steam sign-in could not be verified (expired or reused assertion, Steam unreachable) | "Steam sign-in failed, please try again" |
+| `SteamMismatch` | Signed in to Steam with a different account than the link's Steam ID | "Sign in to Steam with the account you play on" |
+| `Discord` | Discord authorization failed, expired, or the sign-in session (state cookie) was lost | "Please start again from the game" |
+| `Database` / `System` | Service-side failure while saving the link | "Something went wrong, contact an admin" |
+
+**Script contexts:** when a variable is placed inside `<script>` or an attribute, emit it as a JSON literal - `<%- JSON.stringify(SteamId) %>` - instead of `<%= %>`, so quotes and `</script>` sequences cannot break out (the default login template does this for `Login_URL` and `SteamId`).
 
 **Example usage:**
 ```ejs
@@ -289,8 +296,8 @@ Edit the HTML, CSS, and EJS tags as needed. See the [Default Templates](#default
 ### Step 5: Check for Errors
 
 If your template has syntax errors:
-- The service will fall back to the default template
-- An error will be logged: `ERROR IN [TEMPLATE_NAME] TEMPLATE`
+- The template is compiled when it is loaded; a broken template is replaced by the built-in default and a warning is logged
+- Templates live under `UF_SAVE_PATH/templates`; a failed write of the defaults no longer stops the service from starting
 
 **Windows:** Right-click tray icon â†’ "ðŸ“ Logs"
 **Linux:** `journalctl -u ufserverservice -f`

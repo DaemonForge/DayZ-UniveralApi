@@ -169,12 +169,12 @@ void OnGlobalsLoaded(int cid, int status, string oid, string data) {
 
 ```bash
 # Get globals for a module
-curl -X GET https://your-server:3000/Globals/MyMod \
-  -H "Authorization: Bearer YOUR_AUTH_TOKEN"
+curl -X POST https://your-server:3000/Globals/Load/MyMod \
+  -H "Auth-Key: YOUR_AUTH_TOKEN"
 
-# Set globals for a module
-curl -X POST https://your-server:3000/Globals/MyMod \
-  -H "Authorization: Bearer YOUR_AUTH_TOKEN" \
+# Set globals for a module (replaces the stored document)
+curl -X POST https://your-server:3000/Globals/Save/MyMod \
+  -H "Auth-Key: YOUR_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"serverMessage": "Welcome!", "eventActive": true}'
 ```

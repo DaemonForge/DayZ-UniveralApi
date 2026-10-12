@@ -202,7 +202,7 @@ When the template is rendered in the Electron UI, the host injects a `window.UF`
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `UF.loadGlobal(name)` | `Promise<object\|null>` | Load a global's data from MongoDB |
+| `UF.loadGlobal(name)` | `Promise<object\|null>` | Load a global's data from MongoDB; resolves `null` when the global does not exist |
 | `UF.saveGlobal(name, data)` | `Promise<boolean>` | Save data to a global (operator confirmation required) |
 | `UF.ready()` | `void` | Notify host that template finished loading (called automatically on DOM load) |
 
@@ -245,9 +245,9 @@ window.onUFReady = function(data) {
 - Handle errors gracefully and display user-friendly messages
 - Validate user input before saving
 - Stay under the **2 MB** template size limit
-- Don't use external CDN links (iframe is sandboxed, no network access)
+- Don't use external CDN links - keep everything inline so the template works offline and the operator can audit it (the sandbox blocks top-level navigation and popups, not resource loads)
 - Don't try to access `parent.document` (cross-origin restriction)
-- Don't use `window.open()` or navigation (sandbox blocks it)
+- Don't navigate the frame; the host does not follow it and the operator loses the editor
 
 ---
 

@@ -28,9 +28,12 @@ This is useful for processing messages in order.
 
 ### LIFO (Last In, First Out)
 
-Messages are returned **newest first**. With a limit of 15 and 100 unread messages:
-- **First read**: Returns messages 86-100 (newest 15 unread)
-- The pointer still advances to the newest message, so subsequent reads continue from older messages
+LIFO only changes the order **within a page**. The service always drains the oldest unread messages first so nothing is ever skipped; a LIFO page is that same page in newest-first order. With a limit of 15 and 100 unread messages:
+- **First read**: Returns messages 15 down to 1 (the oldest 15 unread, newest-first)
+- **Second read**: Returns messages 30 down to 16
+- To get **only the newest N**, use `ReadLatest()` / `SkipToLatest` instead
+
+A page holds at most 1000 messages (about 4 MB); the pointer advances only past the messages actually delivered. A message becomes readable about 2 seconds after it was written.
 
 ### Skip to Latest Mode
 
@@ -58,7 +61,7 @@ UF().Msg().ReadLatest("MyMod", "notifications", 15, callback);
 | Reset | [YES] | âŒ |
 | Purge | [YES] | âŒ |
 
-*Player writes are controlled by the queue's `AllowPlayerWrites` metadata setting. Server must enable this for players to write.
+*Player writes are controlled by the queue's `AllowPlayerWrites` metadata setting (**off by default**). The server must post the meta (`UQueueMeta("FIFO", true)` or `meta.AllowPlayerWrites = 1`) for players to write; a denied player write comes back as `UF_UNAUTHORIZED` (`Status: "NoPerms"`), not as an auth failure. Player messages are limited to 64 KB and must be the same kind (string or object) as the queue once it is pinned - a server write or the HTTP `Meta` route (`Kind`) pins it, player writes never do; a mismatching player write is rejected with `UF_ERROR` (`Status: "Error"`). `UQueueMeta` has no Kind field; pin from the service side or with the first server write.
 
 ## UQueueHandler<T> - Typed Queue Handler
 
@@ -192,7 +195,7 @@ UFMsgEndpoint msg = UF().Msg();
 // Read all unread messages
 msg.Read("MyMod", "notifications", new UFMsgCallback<MyMessage>(this, "OnMessage", "notifications"));
 
-// Read with limit (FIFO: oldest N unread, LIFO: newest N unread)
+// Read with limit (oldest N unread; LIFO only reverses the order within the page)
 msg.Read("MyMod", "notifications", 10, callback);
 ```
 
@@ -263,7 +266,7 @@ autoptr UQueueMeta meta = new UQueueMeta();
 meta.AllowPlayerWrites = 0;
 
 // No callback = no polling
-autoptr UQueueHandlerBase m_WriteOnlyQueue = new UQueueHandlerBase("MyMod", "events", meta);
+autoptr UQueueHandlerBase m_WriteOnlyQueue = UQueueHandlerBase.CreateWriter("MyMod", "events", meta);
 ```
 
 ## Complete Example
@@ -372,7 +375,8 @@ class FeedbackSystem {
 6. **Cancel pending reads** in destructors
 7. **Use ReadLatest() for reconnection** - skip stale messages when a client reconnects
 8. **Choose FIFO for ordered processing** - when message order matters
-9. **Choose LIFO for latest-first** - when you want newest messages first
+9. **Choose LIFO for newest-first pages** - it reorders each page, it does not skip old messages; use `ReadLatest()` for "latest N only"
+10. **One auth key per DayZ server** - server read pointers are kept per auth key, so servers sharing a key compete for the same messages
 
 ## Special Limit Values
 

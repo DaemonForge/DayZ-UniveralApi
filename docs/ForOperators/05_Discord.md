@@ -71,6 +71,7 @@ https://192.168.1.100:8443/discord/callback
 - Use HTTPS
 - Match your UF Service's public address exactly
 - Include the `/discord/callback` path
+- The service uses the host the player's browser connected to (`Host` header, port included). With Let's Encrypt enabled and a browser Host whose hostname is **not** `LetsEncypt.Domain`, it falls back to the domain plus `:<Port>` when `Port` is not 443 (`https://uf.example.com:8443/discord/callback`). Behind NAT 443->8443 the browser's Host is port-less, so register the port-less URL
 
 ---
 
@@ -177,14 +178,18 @@ Your Discord server's ID.
 
 **Recommendation:** Keep `false` to prevent account sharing issues.
 
+#### Steam sign-in (always on)
+
+Before the Discord step the player signs in to Steam (OpenID) in the browser; the link only proceeds when the signed-in Steam account is the Steam ID in the URL. Steam's assertion is accepted once and only within 5 minutes; two short-lived cookies (`uf_ds_steam`, `uf_ds_state`) tie the Steam and Discord steps to that browser. A mismatch shows the `SteamMismatch` error page. There is no setting to disable this step.
+
 #### Restrict_Sign_Up
 
 | Value | Behavior |
 |-------|----------|
 | `false` | All players can link Discord |
-| `true` | Geographic restrictions are applied |
+| `true` | The sign-up gate runs: the client IP is geolocated (ip-api.com, cached 5 minutes), proxy/hosting addresses are refused, then `Restrict_Sign_Up_Countries` is applied |
 
-When enabled, uses `Restrict_Sign_Up_Countries` for filtering.
+Set `TrustProxyHeaders: true` when behind the Cloudflare tunnel or a proxy, or the gate sees the proxy's IP.
 
 #### Required_Role
 
@@ -202,7 +207,7 @@ Discord Role ID that prevents players from linking.
 
 #### Restrict_Sign_Up_Countries
 
-Array of country codes for geographic filtering.
+Array of ISO country codes for geographic filtering (case-insensitive). Only used when `Restrict_Sign_Up` is `true`.
 
 **Blacklist mode (block specific countries):**
 ```json
@@ -216,6 +221,10 @@ This blocks China and Russia.
 ```
 This only allows US, Canada, UK, and Germany.
 
+`[]` keeps the proxy/hosting check only. Refused players see the `Restricted` error page.
+
+**Upgrade note:** earlier builds never enforced this list. If your file still has the old sample value `["CN"]` with `Restrict_Sign_Up: true`, it is now a **whitelist that only admits China** - change it to `["blacklist", "CN"]` or `[]`.
+
 **Note:** Geographic detection uses IP geolocation and may not be 100% accurate.
 
 ---
@@ -226,12 +235,15 @@ This only allows US, Canada, UK, and Germany.
 
 1. Player connects to your DayZ server
 2. Player receives a link URL (if `PromptDiscordOnConnect` is enabled, or via in-game mod feature)
-3. Link format: `https://your-uf-service/Discord/login/STEAM_ID`
+3. Link format: `https://your-uf-service/Discord/STEAM_ID` (landing page) or `https://your-uf-service/Discord/login/STEAM_ID` (starts the flow directly)
 4. Player opens the link in their browser
-5. Player is redirected to Discord for authorization
-6. Player authorizes the application
-7. Player is redirected back to UF Service
-8. Steam account is linked to Discord account in database
+5. The player is sent to Steam to sign in; Steam returns to `/Discord/steam`, where the service verifies the signature and that the signed-in account **is** `STEAM_ID` (sign-up gate and `AlreadyLinked` checks run here)
+6. Player is redirected to Discord for authorization (a signed 10-minute state token, bound to the `uf_ds_state` cookie in that browser, protects the callback)
+7. Player authorizes the application
+8. Player is redirected back to `/discord/callback`; the service checks guild membership, `Required_Role` / `BlackList_Role`
+9. Steam account is linked to Discord account in database (`Players.Discord`)
+
+The four browser routes are limited to 20 requests per minute per IP.
 
 ### Login Page Customization
 
@@ -333,9 +345,11 @@ Body: { "Message": "Server announcement!" }
 
 **Get Messages from Channel:**
 ```
-POST /Discord/Channel/Get/{ChannelId}
+POST /Discord/Channel/Messages/{ChannelId}
 Body: { "Limit": 10 }
 ```
+
+Every route and response shape is listed in [API Endpoints - Discord](13_API_Endpoints_Discord.md).
 
 ---
 
@@ -349,11 +363,13 @@ GET /Status
 ```
 
 The `Discord` field shows:
-- `"Ready"` - Bot connected and working
+- `"Online"` - Bot connected and working
 - `"Disabled"` - Discord not configured
-- `"Disconnected"` - Bot lost connection
+- `"Disconnected"` - Bot lost the gateway (reconnects with backoff, up to 60 s between attempts)
 - `"Pending"` - Bot is connecting
-- `"Error"` - Configuration or connection error
+- `"Error"` - Login failed (invalid `Bot_Token`)
+
+While the bot is not `Online`, API calls answer `{ "Status": "NotSetup" }` (Disabled) or `{ "Status": "Error", "Error": "Discord Disconnected|Pending|Error" }`.
 
 ### Common Errors
 
@@ -375,9 +391,16 @@ The `Discord` field shows:
 
 #### "Player Doesn't have discord set up"
 
-**Cause:** The player has not linked their Discord account.
+**Cause:** The player has not linked their Discord account (`Status: "NotSetup"` on every Discord route, including `/Discord/Check`).
 
 **Solution:** Player needs to complete the Discord linking process.
+
+#### Steam sign-in errors (`Steam`, `SteamMismatch`, `Restricted` pages)
+
+- `Steam`: the Steam OpenID response could not be verified (Steam unreachable, tampered or expired return). Player retries from the game link.
+- `SteamMismatch`: the player is signed in to steamcommunity.com with a different account than the Steam ID in the link. Sign in with the account used in game.
+- `Restricted`: refused by `Restrict_Sign_Up_Countries`.
+- A callback with a stale/missing state (`Your sign-in session is invalid or has expired`) means the browser cookie set at the start of the flow was lost (10-minute limit, cookies blocked, or a different browser) - restart from the link.
 
 #### OAuth2 Callback Errors
 

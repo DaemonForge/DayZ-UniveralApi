@@ -72,7 +72,7 @@ Common setups:
 
 Note: Some integrated services have their own costs:
 - OpenAI API: Pay per token usage
-- ElevenLabs TTS: Pay per character
+- OpenAI TTS (`gpt-4o-mini-tts`): pay per character (player tokens are limited to 10 generations per minute)
 - MongoDB Atlas (cloud): Free tier available, paid for more resources
 
 ---
@@ -314,11 +314,11 @@ With `AllowToReRegister: true`, players can re-link, but this replaces the old l
 
 ### What does AllowClientWrite do and should I enable it?
 
-**`AllowClientWrite`** allows player game clients to directly write data to the database.
+**`AllowClientWrite`** allows player game clients to call `/Object/Query/Update/:mod` directly.
 
 **Default: `false` (recommended)**
 
-When disabled, only authenticated server requests can write data. When enabled, any client with an auth token could potentially modify data.
+When disabled, only authenticated server requests can write data. When enabled, any client with a player token can bulk-update **Objects of the mod in the URL** that are public or list that player in `AllowedPlayers` (rule-gated objects are excluded). It never grants writes to the Players collection - those answer `Status: "NoPerms"`.
 
 **Only enable if:**
 - You have a specific mod requiring client writes

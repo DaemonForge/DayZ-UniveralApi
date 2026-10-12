@@ -14,6 +14,8 @@ The Globals database stores server-wide mod data that isn't tied to specific pla
 
 **MongoDB Collection**: `Globals`
 
+**Response convention**: ordinary outcomes are HTTP 200 (with a `Status` envelope on Update/Transaction); 4xx only for auth and malformed requests; 500 for database errors. See [Object endpoints](09_API_Endpoints_Object.md#overview).
+
 ---
 
 ## Globals Data Structure
@@ -32,7 +34,7 @@ Globals are stored with this structure:
 }
 ```
 
-Each mod has one global document identified by `Mod` name.
+Each mod has one global document identified by `Mod` name (`{ Mod: 1 }` is a unique index).
 
 ---
 
@@ -57,14 +59,14 @@ Load global data for a mod. If data doesn't exist and a body is provided by a se
 }
 ```
 
-If provided by a server request and no global exists, this becomes the initial data.
+If provided by a server request and no global exists, this becomes the initial data (concurrent first loads all receive the one stored document).
 
 **Response Codes**:
-| Code | Meaning |
-|------|---------|
-| 200 | Global data found and returned |
-| 203 | Data not found or creation failed |
-| 500 | Server error |
+| Code | Body | Meaning |
+|------|------|---------|
+| 200 | stored `Data` | Global found (or just created by a server) |
+| 200 | request body | Not found and nothing to create from (player caller, or empty body); `{}` maps to `UF_EMPTY` on the mod |
+| 500 | request body | Database error (`UF_SERVERERROR` on the mod) |
 
 **Response Body**:
 ```json
@@ -79,7 +81,7 @@ If provided by a server request and no global exists, this becomes the initial d
 
 ### POST /Globals/Save/:mod
 
-Save global data for a mod. Creates or updates.
+Save global data for a mod. Creates or **replaces** the whole stored `Data` document in one atomic write. Keys missing from the body are removed; use Update or Transaction for partial changes.
 
 **Authentication**: Server auth only
 
@@ -88,7 +90,7 @@ Save global data for a mod. Creates or updates.
 |-----------|------|-------------|
 | `mod` | string | Mod name/namespace |
 
-**Request Body**:
+**Request Body** (must be a JSON object):
 ```json
 {
   "totalMoney": 5000000,
@@ -100,10 +102,8 @@ Save global data for a mod. Creates or updates.
 **Response Codes**:
 | Code | Meaning |
 |------|---------|
-| 200 | Update successful |
-| 201 | New global created |
-| 203 | Operation failed |
-| 500 | Server error |
+| 200 | Saved; the body is echoed back |
+| 500 | Nothing was stored (database error or non-object body); the body is echoed back |
 
 ---
 
@@ -118,13 +118,15 @@ Update a specific field in the global data.
 {
   "Element": "inflation",
   "Operation": "set",
-  "Value": 1.10
+  "Value": "1.10"
 }
 ```
 
-**Supported Operations**: `set`, `unset`, `push`, `pull`, `pullAll`, `mul`, `rename`
+`Value` is a JSON literal inside a string, decoded before storage (`"1.10"` -> number, `"\"text\""` -> string, `"true"` -> boolean); see the [Update wire format](09_API_Endpoints_Object.md#post-objectupdateobjectidmod).
 
-**Response Body**:
+**Supported Operations** (case-insensitive): `set`, `unset`, `push`, `pull`, `pullAll`, `mul`, `rename`
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -132,6 +134,14 @@ Update a specific field in the global data.
   "ID": "EconomyMod"
 }
 ```
+
+| Status | Meaning |
+|--------|---------|
+| `Success` | Updated |
+| `NotFound` | No Globals document for this mod yet (Save or Load-with-default first) |
+| `Error` | Unknown operation / blank element |
+
+HTTP 500 with the same envelope on a database error.
 
 ---
 
@@ -149,7 +159,9 @@ Atomic increment/decrement on a global numeric field.
 }
 ```
 
-**Response Body**:
+`Element` is required (`Status: "Error"`, `Error: "Element is required"` otherwise). No Min/Max validation exists on Globals.
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -158,6 +170,8 @@ Atomic increment/decrement on a global numeric field.
   "Element": "totalMoney"
 }
 ```
+
+`Value` is the value this call produced. `Status` is `NotFound` when no Globals document exists for the mod and `Error` when the increment failed (non-numeric field). HTTP 500 on a database error.
 
 ---
 
@@ -190,20 +204,22 @@ Check the health and status of the UF Server Service.
 **Fields**:
 | Field | Description |
 |-------|-------------|
-| `Status` | `Success` if database is writable, `Error` otherwise |
-| `Error` | `noerror` if authenticated, `NoAuth` if not, or error description |
+| `Status` | `Success` if database is writable, `Error` otherwise (HTTP 500) |
+| `Error` | `noerror` if authenticated (server key or player token), `NoAuth` if not, or error description |
 | `Version` | UF Server Service version |
 | `Discord` | Discord bot status |
 | `OpenAI` | OpenAI connection status |
 
-**Discord Status Values**:
+**Discord Status Values** (follow the gateway events):
 | Status | Meaning |
 |--------|---------|
 | `Online` | Bot is connected and ready |
 | `Disabled` | Discord not configured |
-| `Disconnected` | Bot was connected but disconnected |
+| `Disconnected` | Bot was connected but lost the gateway (or its session was invalidated); it reconnects with backoff |
 | `Pending` | Bot is connecting |
-| `Error` | Bot encountered an error |
+| `Error` | Login failed (invalid token) |
+
+While the bot is not `Online`, every `/Discord/*` API route answers `{ "Status": "NotSetup" }` (Disabled) or `{ "Status": "Error", "Error": "Discord Disconnected|Pending|Error" }`.
 
 **OpenAI Status Values**:
 | Status | Meaning |
@@ -211,10 +227,10 @@ Check the health and status of the UF Server Service.
 | `Online` | OpenAI API configured and ready |
 | `Pending` | Not yet initialized |
 | `Disabled` | OpenAI not configured |
-| `Error` | Configuration or connection error |
+| `Error` | Configuration or connection error (re-tested every minute) |
 
 **Health Check Behavior**:
-The status endpoint writes a test record to MongoDB to verify database connectivity. This ensures:
+The status endpoint writes a test record to MongoDB (`Globals`, `Mod: "UniversalApiStatus"`) to verify database connectivity. This ensures:
 - MongoDB is reachable
 - Database is writable
 - Connection credentials are valid

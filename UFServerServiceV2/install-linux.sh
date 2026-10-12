@@ -2008,6 +2008,14 @@ except: pass
         tunnel_enabled="true"
     fi
 
+    # TrustProxyHeaders: in tunnel/proxy mode every request reaches the service from the local
+    # cloudflared connector / the proxy, so the service must read the forwarded client IP or all
+    # players share one rate-limit bucket. Only switched ON here; never forced off on reconfigure.
+    local trust_proxy="false"
+    if [[ "$CFG_SSL_MODE" == "tunnel" || "$CFG_SSL_MODE" == "proxy" ]]; then
+        trust_proxy="true"
+    fi
+
     # Escape user-entered strings for safe JSON embedding
     local esc_discord_bot_token esc_discord_client_id esc_discord_client_secret esc_discord_guild_id esc_openai_key esc_le_domain esc_le_email
     esc_discord_bot_token=$(json_escape "${CFG_DISCORD_BOT_TOKEN}")
@@ -2018,7 +2026,9 @@ except: pass
     esc_le_domain=$(json_escape "${CFG_LE_DOMAIN}")
     esc_le_email=$(json_escape "${CFG_LE_EMAIL}")
     
-    cat > "$config_file" << EOF
+    # Key set mirrors configLoader.js BASE_DEFAULT_CONFIG (keep them in sync). Written to a
+    # sibling file first; an existing config.json is MERGED below, not replaced.
+    cat > "$config_file.new" << EOF
 {
     "DBServer": "${db_server}",
     "DB": "${db_name}",
@@ -2028,6 +2038,11 @@ except: pass
     "CreateIndexes": true,
     "LogToFile": true,
     "CheckForNewVersion": true,
+    "SkipIndexCreation": false,
+    "LogRetentionDays": 30,
+    "MessageRetentionDays": 0,
+    "ChatRetentionDays": 0,
+    "cpuCount": 1,
     "RequestLimit": 500,
     "RequestLimitQuery": 400,
     "RequestLimitStatus": 100,
@@ -2035,7 +2050,11 @@ except: pass
     "RequestLimitTranslate": 200,
     "RequestLimitLogger": 500,
     "RequestLimitCrypto": 150,
+    "RequestLimitTTS": 15,
+    "RequestLimitImages": 30,
     "RateLimitWhiteList": ["127.0.0.1"],
+    "TrustProxyHeaders": ${trust_proxy},
+    "MaxBodySize": "32mb",
     "ServerAuth": [${auth_tokens_json}],
     "ServerAuthLabels": [${auth_labels_json}],
     "Certificate": "${cert_path}",
@@ -2053,9 +2072,13 @@ except: pass
     },
     "OpenAIApi": {
         "ApiKey": "${esc_openai_key}",
-        "enablePromptProtection": true
+        "BaseURL": "",
+        "DefaultModel": "",
+        "EmbeddingModel": "",
+        "enablePromptProtection": true,
+        "RequestTimeoutSeconds": 60,
+        "SkipCheck": false
     },
-    "Functions": {},
     "LetsEncypt": {
         "Enabled": ${le_enabled},
         "Domain": "${esc_le_domain}",
@@ -2076,7 +2099,50 @@ except: pass
     }
 }
 EOF
-    
+
+    if [[ -f "$config_file" ]] && command -v python3 &>/dev/null; then
+        # Reconfigure: merge only the wizard-managed keys into the existing file, so settings the
+        # wizard never asks about (Discord role gates, whitelist, IP, OpenAI provider, limits,
+        # retention, cpuCount, ...) survive. Keys the existing file lacks get the template value.
+        if UF_OLD="$config_file" UF_NEW="$config_file.new" python3 - <<'PYEOF'
+import json, os
+old_path, new_path = os.environ["UF_OLD"], os.environ["UF_NEW"]
+with open(new_path) as f:
+    new = json.load(f)
+with open(old_path) as f:
+    old = json.load(f)
+MANAGED = {
+    "DBServer", "DB", "Port", "ServerAuth", "ServerAuthLabels", "Certificate", "CertificateKey",
+    "Discord.Client_Id", "Discord.Client_Secret", "Discord.Bot_Token", "Discord.Guild_Id",
+    "OpenAIApi.ApiKey",
+    "LetsEncypt.Enabled", "LetsEncypt.Domain", "LetsEncypt.Email", "LetsEncypt.AltNames",
+    "Proxy.primaryDomain", "Proxy.subdomain", "Proxy.token", "Proxy.autoRenew",
+    "Tunnel.enabled", "Tunnel.token",
+}
+if new.get("TrustProxyHeaders") is True:
+    MANAGED.add("TrustProxyHeaders")  # tunnel/proxy mode: switch it on; never switch it off here
+def merge(dst, src, prefix=""):
+    for k, v in src.items():
+        path = prefix + k
+        if k not in dst or path in MANAGED:
+            dst[k] = v
+        elif isinstance(v, dict) and isinstance(dst[k], dict):
+            merge(dst[k], v, path + ".")
+merge(old, new)
+with open(old_path, "w") as f:
+    json.dump(old, f, indent=4)
+PYEOF
+        then
+            rm -f "$config_file.new"
+            print_status "Merged wizard settings into the existing configuration (other keys kept)."
+        else
+            print_warning "Could not merge into the existing config.json (invalid JSON?) - replacing it (backup was taken)."
+            mv -f "$config_file.new" "$config_file"
+        fi
+    else
+        mv -f "$config_file.new" "$config_file"
+    fi
+
     # Create symlink in data directory
     ln -sfn "$config_file" "$DATA_DIR/config.json"
     

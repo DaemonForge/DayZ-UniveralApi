@@ -16,6 +16,8 @@ The Object database stores mod-created objects such as:
 
 **Authentication**: Server auth required for write operations. Player or server auth for read operations.
 
+**Response convention** (all data endpoints): ordinary outcomes - found, not found, empty, rejected by a business rule, upstream failure - are HTTP **200**, with a `Status` envelope where the route has one. HTTP 4xx is reserved for authentication (`401 { "Status": "NoAuth" }`) and malformed requests (`400`, `413 TooLarge`); the DayZ mod treats any 4xx as an auth failure and renews its token. HTTP 500 is an unexpected server error. Unknown routes answer `501 { "Status": "Error", "Error": "Requested bad URL" }`.
+
 ---
 
 ## Endpoints
@@ -41,18 +43,17 @@ Load an object from the database. If the object doesn't exist and a request body
 }
 ```
 
-If the object doesn't exist and a body is provided from a server request, a new object is created with this data.
+If the object doesn't exist and a body is provided from a server request, a new object is created with this data. Concurrent first loads all receive the one stored document.
 
 **Response Codes**:
-| Code | Meaning |
-|------|---------|
-| 200 | Object found and returned |
-| 201 | New object created (server only) |
-| 204 | Object not found, no data in request body |
-| 403 | Secure object - requesting player is not permitted (`{ "Status": "NoPerms" }`) |
-| 500 | Server error |
+| Code | Body | Meaning |
+|------|------|---------|
+| 200 | stored data | Object found |
+| 200 | request body | Object not found: a server request with a non-empty body created it; otherwise the body is echoed (`{}` maps to `UF_EMPTY` on the mod) |
+| 200 | request body | Secure object the requesting player may not see: the caller's default body is echoed exactly as for a missing object (hidden like Query does; `{}` maps to `UF_EMPTY`) |
+| 500 | `{ "error": "..." }` | Database error |
 
-**Response Body** (200/201):
+**Response Body** (found/created):
 ```json
 {
   "ObjectId": "abc123",
@@ -74,7 +75,7 @@ Content-Type: application/json
 
 ### POST /Object/Save/:ObjectId/:mod
 
-Save an object to the database. Creates or updates (upserts) the object.
+Save an object to the database. Creates or updates (upserts) the object; the body replaces the stored `data`.
 
 **Authentication**: Server auth only
 
@@ -96,12 +97,8 @@ Save an object to the database. Creates or updates (upserts) the object.
 **Response Codes**:
 | Code | Meaning |
 |------|---------|
-| 201 | Object saved successfully |
-| 203 | Save operation returned unexpected result |
-| 500 | Server error |
-
-**Response Body**:
-Returns the saved object data with `ObjectId` field populated.
+| 200 | Saved (body echoed back, with `ObjectId` populated when `"NewObject"` was used) |
+| 500 | Database error (body echoed back) |
 
 **Example**:
 ```
@@ -138,13 +135,14 @@ Save an object together with its access control (Secure Objects). Players not gr
 }
 ```
 
-- `AllowedPlayers`: SteamID64s are normalized to GUIDs at write time. 
+- `Data` must be a non-empty object (400 otherwise).
+- `AllowedPlayers`: SteamID64s are normalized to GUIDs at write time.
 - `AccessRules`: evaluated against the requesting player's `Players` document (`playerDoc[Mod]`, `Field` supports dot paths). `Op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `notin`, `contains`, `notcontains`, `exists` (word aliases like `EQUAL`/`NOTIN`/`GTE` accepted case-insensitively; normalized at write time). Values are strings (numbers `"10"`, booleans `"1"`/`"0"`, `in`/`notin` lists comma-separated `"a,b,c"`). Invalid rules are rejected with 400.
 - **AND**: a flat rules array means all rules must pass. **OR**: use groups instead - `"AccessRules": [{ "Rules": [rule, rule] }, { "Rules": [rule] }]` grants access when any group has all of its rules pass. Mixing plain rules and groups in one array is rejected with 400; empty groups are dropped. Flat input is shorthand only - it is stored canonically as a single group, so persisted documents always carry the grouped shape.
 - Missing player data fails positive ops (fail closed); negative ops (`!=`, `notin`, `notcontains`) pass on missing data - combine with `exists` to require the field.
 - Access is granted when the player is allowlisted OR the rules pass. Both empty = public object.
 
-**Response Body**: the saved `Data` payload (like Save).
+**Response Body**: the saved `Data` payload (like Save). 400 `{ "Status": "Error", "Error": "..." }` for an invalid body, 500 on database error.
 
 ---
 
@@ -156,7 +154,7 @@ Replace the access control fields of an existing object. An empty body (`{ "Allo
 
 **Request Body**: `{ "AllowedPlayers": [...], "AccessRules": [...] }` (same semantics as SecureSave).
 
-**Response Codes**: 200 Success, 404 object not found, 400 invalid rules.
+**Response**: 200 `{ "Status": "Success", "ID": "...", "Mod": "..." }`; 200 `{ "Status": "NotFound", "Error": "Object not found", "ID": "...", "Mod": "..." }` when the object does not exist; 400 `{ "Status": "Error", "Error": "..." }` for invalid rules; 500 on database error.
 
 ---
 
@@ -177,29 +175,24 @@ Update a specific field in an object using a designated operation.
 {
   "Element": "fieldName",
   "Operation": "set",
-  "Value": "newValue"
+  "Value": "\"newValue\""
 }
 ```
 
-**Supported Operations**:
+**`Value` wire format**: `Value` is a **JSON literal inside a string** (this is what the mod sends). `"123"` is stored as the number `123`, `"true"` as a boolean, `"[1,2]"` as an array, `"{\"a\":1}"` as an object; a string value must be JSON-quoted (`"\"newValue\""`). Text that is not valid JSON is stored as-is, so `"newValue"` also works for plain words - but `"123"` never stores the string `"123"`. Integers beyond the 53-bit safe range stay strings. A non-string `Value` (a raw JSON number/object) is used unchanged.
+
+**Supported Operations** (case-insensitive; `set` when omitted):
 | Operation | Description |
 |-----------|-------------|
 | `set` | Set field to the specified value (default) |
 | `unset` | Remove the field from the document |
 | `push` | Add value to an array field |
 | `pull` | Remove value from an array field |
-| `pullAll` | Remove all matching values from array |
+| `pullAll` | Empty the array (`Value` ignored unless it is a non-empty array, in which case those values are removed) |
 | `mul` | Multiply numeric field by value |
-| `rename` | Rename the field |
+| `rename` | Rename the field (`Value` is the new field name, kept inside the mod's `data`) |
 
-**Response Codes**:
-| Code | Meaning |
-|------|---------|
-| 200 | Update successful |
-| 203 | Object not found or update failed |
-| 500 | Server error |
-
-**Response Body**:
+**Response** (always HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -208,6 +201,12 @@ Update a specific field in an object using a designated operation.
   "ID": "storage_001"
 }
 ```
+
+| Status | Meaning |
+|--------|---------|
+| `Success` | Field updated |
+| `NotFound` | Object does not exist |
+| `Error` | Unknown `Operation`, blank `Element`, or database error |
 
 ---
 
@@ -244,14 +243,14 @@ With bounds validation:
 **Fields**:
 | Field | Type | Description |
 |-------|------|-------------|
-| `Element` | string | Field name to modify |
+| `Element` | string | Field name to modify (required; dotted paths allowed) |
 | `Value` | number | Amount to add (positive) or subtract (negative) |
-| `Min` | number | (Optional) Minimum allowed result value |
-| `Max` | number | (Optional) Maximum allowed result value |
+| `Min` | number | Minimum allowed result value |
+| `Max` | number | Maximum allowed result value |
 
-When `Min` and `Max` are provided, a validated transaction is performed. If the result would fall outside `[Min, Max]`, the transaction is **rejected** (not clamped) and returns `"Status": "Error"` with `"Error": "Out of Range"`.
+**Both** `Min` and `Max` must be present for the validated path; a single bound is ignored and the plain (unbounded) increment runs. When both are given and the result would fall outside `[Min, Max]`, the transaction is **rejected** (not clamped) and returns `"Status": "Error"` with `"Error": "Out of Range"` and the current value. The validated path also requires the field to already exist: a first-time field answers `Status: "NotFound"`, whereas the plain path creates it.
 
-**Response Body**:
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -262,6 +261,8 @@ When `Min` and `Max` are provided, a validated transaction is performed. If the 
 }
 ```
 
+`Value` is the value this call produced. `Status` is `NotFound` when the object (or, validated, the field) does not exist and `Error` with an `Error` text for a missing `Element` or an out-of-range result. HTTP 500 only on a database error.
+
 ---
 
 ## Query Endpoint
@@ -270,7 +271,7 @@ When `Min` and `Max` are provided, a validated transaction is performed. If the 
 
 Execute a MongoDB query against the Objects collection.
 
-**Authentication**: Server or Player auth (player auth requires objects to be in the Objects collection)
+**Authentication**: Server or Player auth
 
 **Rate Limit**: Uses `RequestLimitQuery` (default 400 per 10 seconds)
 
@@ -293,17 +294,19 @@ Execute a MongoDB query against the Objects collection.
 **Fields**:
 | Field | Type | Description |
 |-------|------|-------------|
-| `Query` | string | JSON-encoded MongoDB query filter |
-| `OrderBy` | string | JSON-encoded sort specification (1=asc, -1=desc) |
-| `MaxResults` | number | (Optional) Maximum number of results to return |
-| `FixQuery` | number | If 1, prefixes query fields with `data.` for nested queries |
-| `ReturnObject` | string | (Optional) Specific sub-field to return from each result |
+| `Query` | string | JSON-encoded MongoDB query filter (must decode to an object) |
+| `OrderBy` | string | JSON-encoded sort specification (1=asc, -1=desc; must decode to an object) |
+| `MaxResults` | number | (Optional) Maximum number of results to return; `-1`/`0` = no limit |
+| `FixQuery` | number/boolean | If `1`/`true`, prefixes query and sort field keys with `data.` (logical `$and`/`$or`/`$nor` are recursed into; values such as `$elemMatch` operands are left alone) |
+| `ReturnObject` | string | (Optional) Dotted path inside `data` to return from each result instead of the whole object |
 
-**Important**: `Query` and `OrderBy` must be **JSON strings**, not objects.
+**Important**: `Query` and `OrderBy` must be **JSON strings**, not objects. Invalid JSON, a non-object, or a disallowed operator (`$where`, `$function`, `$accumulator` at any depth; player tokens also lose `$expr`) is a malformed request: HTTP 400 `{ "Status": "Error", "Error": "...", "Count": 0, "Results": [] }`.
 
-**Secure Objects**: player-auth queries are automatically filtered - players only receive objects that are public, list them in `AllowedPlayers`, or whose `AccessRules` they pass. Server-auth queries are unfiltered. Because `MaxResults` limits the database fetch before rule evaluation, a capped page can return fewer results than `MaxResults` when rule-gated objects are filtered out.
+**Scope**: a server may target another mod by putting `Mod` in the query; a player token is always pinned to the URL mod.
 
-**Response Body**:
+**Secure Objects**: player-auth queries are automatically filtered - players only receive objects that are public, list them in `AllowedPlayers`, or whose `AccessRules` they pass. Hidden objects do not count toward `MaxResults`. Player queries are additionally capped at **500 results and 5 seconds** of database time; a query that errors or times out answers `Error`. A player's `$regex` must be a simple pattern: plain text, `^prefix`, `suffix$`, character classes, alternation, bounded repeats and at most one `*` or `+`, no repeated groups, look-arounds or back-references, up to 128 characters; `$options` may use only `i`, `m` and `s`. Server-auth queries are unfiltered and uncapped.
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -320,8 +323,8 @@ Execute a MongoDB query against the Objects collection.
 | Status | Meaning |
 |--------|---------|
 | `Success` | Query executed, results found |
-| `Empty` | Query executed, no results found |
-| `Error` | Query failed |
+| `Empty` | Query executed, no results found (also any failure for a player token) |
+| `Error` | Query failed (server tokens only) |
 
 ---
 
@@ -329,7 +332,7 @@ Execute a MongoDB query against the Objects collection.
 
 Update multiple objects matching a query.
 
-**Authentication**: Server auth, or Player auth with `AllowClientWrite: true`
+**Authentication**: Server auth, or Player auth with `AllowClientWrite: true` (then only Objects of the URL mod that are public or list the player in `AllowedPlayers`; rule-gated objects are never touched by player bulk updates)
 
 **Request Body**:
 ```json
@@ -341,11 +344,13 @@ Update multiple objects matching a query.
   },
   "Element": "locked",
   "Operation": "set",
-  "Value": true
+  "Value": "true"
 }
 ```
 
-**Response Body**:
+`Value` uses the same JSON-literal-in-a-string format as Update. Operations are the same set.
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -354,6 +359,14 @@ Update multiple objects matching a query.
   "Count": 5
 }
 ```
+
+| Status | Meaning |
+|--------|---------|
+| `Success` | `Count` documents matched |
+| `Empty` | No document matched |
+| `Error` | Unknown operation or database error |
+
+An invalid inner `Query` is HTTP 400 as for Query.
 
 ---
 
@@ -374,11 +387,10 @@ Delete an object from the database.
 **Response Codes**:
 | Code | Meaning |
 |------|---------|
-| 200 | Object deleted successfully |
-| 404 | Object not found |
+| 200 | Deleted, or not found (see bodies below) |
 | 500 | Server error |
 
-**Response Body** (200):
+**Response Body** (deleted; no `Status` field, maps to `UF_SUCCESS` on the mod):
 ```json
 {
   "success": true,
@@ -387,10 +399,11 @@ Delete an object from the database.
 }
 ```
 
-**Response Body** (404):
+**Response Body** (not found; `UF_NOTFOUND` on the mod):
 ```json
 {
-  "error": "Object not found",
+  "Status": "NotFound",
+  "Error": "Object not found",
   "deleted": false,
   "deletedCount": 0
 }
@@ -445,29 +458,32 @@ Objects are stored with this structure:
     "nested": { "key": "value" }
   },
   "AllowedPlayers": ["<guid>", "..."],
-  "AccessRules": [{ "Mod": "MyRPGMod", "Field": "Level", "Op": ">=", "Value": "25" }]
+  "AccessRules": [{ "Rules": [{ "Mod": "MyRPGMod", "Field": "Level", "Op": ">=", "Value": "25" }] }]
 }
 ```
 
 **Notes**:
 - The `Mod` field is automatically added to all objects
-- Your data is stored inside the `data` field
+- Your data is stored inside the `data` field (`{ ObjectId, Mod }` is unique)
 - When using `FixQuery: 1`, your query fields are prefixed with `data.`
 - The `ObjectId` field is separate from MongoDB's `_id`
 - `AllowedPlayers`/`AccessRules` only exist on objects saved via `SecureSave`/`SetAccess`. They live on the envelope (not inside `data`) so Load/Query responses never expose them to clients.
+- V1 (Universal API) stored the body under `Data`; the service renames it to `data` once, at boot, so V1 objects stay readable.
 
 ---
 
 ## Error Handling
 
-All endpoints return errors in this format:
-```json
-{
-  "error": "Error description"
-}
-```
+| HTTP | Body | When |
+|------|------|------|
+| 401 | `{ "Status": "NoAuth", "Error": "Unauthorized" }` | Missing/invalid auth key or expired player token (`{ "Status": "Error", "Error": "Invalid Auth", ... }` on the Query routes) |
+| 400 | `{ "Status": "Error", "Error": "..." }` | Malformed request: invalid access rules, bad `Query` JSON, disallowed operator, unparsable body |
+| 413 | `{ "Status": "Error", "Error": "TooLarge" }` | Body over the caller's size tier |
+| 429 | `{ "Status": "Error", "Error": "RateLimited" }` | Rate limited |
+| 500 | `{ "error": "..." }` (Load/Save/Delete) or `{ "Status": "Error", ... }` | Database or unexpected error |
+| 501 | `{ "Status": "Error", "Error": "Requested bad URL" }` | Unknown route |
 
-Or for transaction/update operations:
+Transaction/update style envelopes:
 ```json
 {
   "Status": "Error",
@@ -478,9 +494,13 @@ Or for transaction/update operations:
 ```
 
 Common errors:
-- `Invalid Auth` - Authentication failed
-- `Database Write Error` - MongoDB write operation failed
-- `Invalid JSON in Query` - Query string is not valid JSON
+- `Invalid Auth` - Authentication failed on a Query route
+- `Invalid JSON in Query` / `Invalid JSON in OrderBy` - not valid JSON
+- `Query and OrderBy must be JSON objects`
+- `Query operator $where is not allowed`
+- `Query operator $expr is not allowed` (player tokens, Query and Query/Update)
+- `Query $regex is too complex for a player token: plain, prefix and contains patterns only` / `Query $options may only use i, m and s` (player tokens)
+- `Out of Range` - validated transaction rejected
 
 ## Tags
 `operators`, `api`, `endpoints`, `objects`, `database`, `reference`, `doc-usage`

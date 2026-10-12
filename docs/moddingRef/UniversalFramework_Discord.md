@@ -157,9 +157,9 @@ UF().ds().RemoveRole(playerId, "RoleId123", this, "OnRoleRemoved");
 ```enforce
 UF().ds().GetUsersChannel(playerId, this, "OnChannelInfo");
 
-void OnChannelInfo(int cid, int status, string oid, UDiscordChannelInfo info) {
+void OnChannelInfo(int cid, int status, string oid, UDiscordStatusObject info) {
     if (status == UF_SUCCESS && info) {
-        Print("User is in channel: " + info.ChannelName);
+        Print("User " + oid + " is in channel id: " + info.oid); // oid = the player GUID; info.oid = the voice channel id
     }
 }
 ```
@@ -175,11 +175,9 @@ UF().ds().MoveTo(playerId, "VoiceChannelId123", this, "OnMoved");
 ### Create Channel
 
 ```enforce
-autoptr UChannelOptions options = new UChannelOptions();
-options.Type = 0;  // 0 = text, 2 = voice
-options.Parent = "CategoryId123";
-options.Topic = "Channel topic";
-options.Position = 1;
+autoptr UChannelCreateOptions options = new UChannelCreateOptions("Created from DayZ", "text", "Channel topic"); // type: "text" or "voice"
+options.parent = "CategoryId123";
+options.position = 1;
 
 UF().ds().ChannelCreate("new-channel-name", options, this, "OnChannelCreated");
 
@@ -199,9 +197,7 @@ UF().ds().ChannelDelete("ChannelId123", "Cleanup", this, "OnDeleted");
 ### Edit Channel
 
 ```enforce
-autoptr UChannelUpdateOptions options = new UChannelUpdateOptions();
-options.Name = "renamed-channel";
-options.Topic = "Updated topic";
+autoptr UChannelUpdateOptions options = new UChannelUpdateOptions("Updating channel", "renamed-channel", "Updated topic");
 
 UF().ds().ChannelEdit("ChannelId123", "Updating channel", options, this, "OnEdited");
 ```
@@ -220,17 +216,24 @@ UF().ds().ChannelSend("ChannelId123", "Server is online!", this, "OnMessageSent"
 
 ```enforce
 autoptr UDiscordEmbed embed = new UDiscordEmbed();
-embed.Title = "Server Status";
-embed.Description = "Current server information";
-embed.Color = 0x00FF00;  // Green
+embed.title = "Server Status";
+embed.description = "Current server information";
+embed.color = 0x00FF00;  // Green
 
-// Add fields
-embed.AddField("Players", "25/60", true);
-embed.AddField("Uptime", "12h 30m", true);
-embed.AddField("Map", "Chernarus", false);
+// Add fields (UDiscordField: name, value, inline)
+UDiscordField players = new UDiscordField();
+players.name = "Players";
+players.value = "25/60";
+players.inline = true;
+embed.fields.Insert(players);
 
-// Add footer
-embed.Footer = "Updated: " + UUtil.GetTimeStamp();
+UDiscordField mapField = new UDiscordField(); // not "map": that is the built-in map<K,V> type name
+mapField.name = "Map";
+mapField.value = "Chernarus";
+embed.fields.Insert(mapField);
+
+// Add footer (text, icon url - leave the url empty if you have none)
+embed.footer = new UDiscordFooter("Updated: " + UUtil.GetTimeStamp(), "");
 
 UF().ds().ChannelSendEmbed("ChannelId123", embed, this, "OnEmbedSent");
 ```
@@ -244,10 +247,10 @@ filter.Limit = 10;
 
 UF().ds().ChannelMessages("ChannelId123", this, "OnMessages", filter);
 
-void OnMessages(int cid, int status, string oid, array<autoptr UDiscordMessage> messages) {
-    if (status == UF_SUCCESS && messages) {
-        foreach (UDiscordMessage msg : messages) {
-            Print(msg.Author + ": " + msg.Content);
+void OnMessages(int cid, int status, string oid, UDiscordMessagesResponse result) {
+    if (status == UF_SUCCESS && result) {
+        foreach (UDiscordMessage msg : result.GetMessages()) {
+            Print(msg.AuthorName + ": " + msg.Content);
         }
     }
 }

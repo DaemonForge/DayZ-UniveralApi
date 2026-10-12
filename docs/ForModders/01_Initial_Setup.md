@@ -126,6 +126,6 @@ if (!UF().IsOnline())
 ---
 
 ## Next Steps
-- Learn about [Database Operations](UniversalFramework_DBHandler_Basics.md)
-- Integrate [Discord Features](UniversalFramework_Discord.md)
-- Create [AI NPCs](UniversalFramework_AIChat.md)
+- Learn about [Database Operations](../moddingRef/UniversalFramework_DBHandler_Basics.md)
+- Integrate [Discord Features](../moddingRef/UniversalFramework_Discord.md)
+- Create [AI NPCs](../moddingRef/UniversalFramework_AIChat_Overview.md)

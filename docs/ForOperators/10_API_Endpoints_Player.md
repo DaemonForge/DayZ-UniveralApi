@@ -12,6 +12,8 @@ The Player database stores per-player data organized by mod namespace. Each play
 
 **Authentication**: Server auth required for write operations. Player or server auth for read operations.
 
+**Response convention**: ordinary outcomes are HTTP 200 with a `Status` envelope where the route has one; HTTP 4xx is reserved for auth (`401`) and malformed requests (`400`, `413`); see [Object endpoints](09_API_Endpoints_Object.md#overview).
+
 ---
 
 ## Data Structure
@@ -21,8 +23,14 @@ Players are stored with this structure:
 ```json
 {
   "_id": "ObjectId(...)",
-  "GUID": "76561198012345678",
-  "DiscordId": "123456789012345678",
+  "GUID": "k1Y3...base64url...",
+  "AUTH": "eyJhbGciOi...",
+  "Discord": {
+    "id": "123456789012345678",
+    "username": "user",
+    "globalName": "Display Name",
+    "avatar": "https://cdn.discordapp.com/avatars/..."
+  },
   "ModA": {
     "field1": "value1",
     "field2": 123
@@ -31,8 +39,10 @@ Players are stored with this structure:
     "balance": 5000,
     "reputation": 75
   },
-  "Public.ModA": {
-    "publicField": "visible to all"
+  "Public": {
+    "ModA": {
+      "publicField": "visible to all"
+    }
   }
 }
 ```
@@ -40,8 +50,9 @@ Players are stored with this structure:
 **Key Points**:
 - Each player has one document in the `Players` collection
 - Each mod stores its data under its mod name as a key
-- Public data uses the `Public.ModName` prefix
-- Discord linking adds `DiscordId` to the player document
+- Public data lives nested under `Public.<ModName>`
+- Discord linking adds the `Discord` sub-document; `AUTH` is the last player token issued
+- **Reserved mod names**: `GUID`, `AUTH`, `Discord`, `Public`, `LastUpdate`, `_id`, anything starting with `$`, and dotted forms of these (`Discord.id`). Every `/Player/*/:GUID/:mod` route answers HTTP 400 `{ "Status": "Error", "Error": "Reserved mod name" }` for them
 
 ---
 
@@ -56,19 +67,19 @@ Load a player's mod-specific data.
 **URL Parameters**:
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `GUID` | string | Player's GUID |
+| `GUID` | string | Player's GUID (or SteamID64, normalized) |
 | `mod` | string | Mod name/namespace |
 
-**Request Body**: Empty or ignored
+**Request Body** (optional): a default document. A server request whose player/mod data does not exist **stores** this default (like Object Load) and echoes it.
 
 **Response Codes**:
-| Code | Meaning |
-|------|---------|
-| 200 | Player data found and returned |
-| 404 | Player or mod data not found |
-| 500 | Server error |
+| Code | Body | Meaning |
+|------|------|---------|
+| 200 | stored data | Player data found |
+| 200 | request body or `{}` | Player or mod data not found: the default body is echoed (`{}` maps to `UF_EMPTY` on the mod) |
+| 500 | `{ "error": "..." }` | Database error |
 
-**Response Body** (200):
+**Response Body** (found):
 ```json
 {
   "balance": 5000,
@@ -83,7 +94,7 @@ Returns only the data stored under the specified mod key.
 
 ### POST /Player/Save/:GUID/:mod
 
-Save a player's mod-specific data. Creates player record if it doesn't exist.
+Save a player's mod-specific data. Creates the player record if it doesn't exist; the body replaces the mod's data.
 
 **Authentication**: Server auth only
 
@@ -105,10 +116,8 @@ Save a player's mod-specific data. Creates player record if it doesn't exist.
 **Response Codes**:
 | Code | Meaning |
 |------|---------|
-| 200 | Player data saved successfully |
-| 500 | Server error |
-
-**Response Body**: Returns the saved data or operation result.
+| 200 | Saved; the body is echoed back |
+| 500 | Database error |
 
 ---
 
@@ -129,30 +138,40 @@ Update a specific field in a player's mod data.
 {
   "Element": "balance",
   "Operation": "set",
-  "Value": 7500
+  "Value": "7500"
 }
 ```
 
-**Supported Operations**:
+`Element`, `Operation` and `Value` are all required (200 `{ "Status": "Error" }` otherwise). `Value` is a JSON literal inside a string - see the [Update wire format](09_API_Endpoints_Object.md#post-objectupdateobjectidmod) (`"7500"` stores the number 7500; a string needs quotes: `"\"text\""`).
+
+**Supported Operations** (case-insensitive):
 | Operation | Description |
 |-----------|-------------|
 | `set` | Set field to the specified value |
 | `unset` | Remove the field |
 | `push` | Add value to an array field |
 | `pull` | Remove value from an array |
-| `pullAll` | Remove all matching values from array |
+| `pullAll` | Empty the array (or remove the given non-empty array of values) |
 | `mul` | Multiply numeric field by value |
-| `rename` | Rename the field |
+| `rename` | Rename the field (stays inside the mod's data) |
 
-**Response Body**:
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
   "Element": "balance",
-  "GUID": "76561198012345678",
-  "Mod": "EconomyMod"
+  "Mod": "EconomyMod",
+  "ID": "k1Y3...base64url..."
 }
 ```
+
+| Status | Meaning |
+|--------|---------|
+| `Success` | Updated |
+| `NotFound` | No player document for this GUID |
+| `Error` | Unknown `Operation` or blank `Element` (`Error` text included) |
+
+Note the id key is `ID` (the normalized GUID), not `GUID`.
 
 ---
 
@@ -186,16 +205,20 @@ With validation:
 }
 ```
 
-**Response Body**:
+`Element` and `Value` are required (200 `{ "Status": "Error", "Value": 0 }` otherwise). **Both** `Min` and `Max` are required for the bounded path; a single bound is ignored and the plain increment runs. A result outside `[Min, Max]` is rejected with `Status: "Error"`, `Error: "Out of Range"` (the stored value is unchanged and returned in `Value`). The bounded path requires the field to already exist (`Status: "NotFound"` otherwise); the plain path creates it.
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
-  "ID": "76561198012345678",
+  "ID": "k1Y3...base64url...",
   "Mod": "EconomyMod",
   "Value": 4500,
   "Element": "balance"
 }
 ```
+
+`Value` is the value this call produced (dotted `Element` paths are read back correctly).
 
 ---
 
@@ -211,9 +234,13 @@ Load a player's public mod data. No authentication required.
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `GUID` | string | Player's GUID |
-| `mod` | string | Mod name (will be prefixed with `Public.`) |
+| `mod` | string | Mod name (read from `Public.<mod>`) |
 
-**Response**: Returns data stored under `Public.ModName`.
+**Request Body** (optional): default document, echoed when nothing is stored (`{}` -> `UF_EMPTY`).
+
+**Response**: 200 with the data stored under `Public.<mod>` (whatever `PublicSave` stored, normally an object); 500 on database error.
+
+> **V1 databases**: V1 stored public values as bare strings (`"Public.MyMod": "text"`). V2 returns such a value as a bare JSON string body, which the V2 mod cannot parse into an object (`UF_JSONERROR`). V1 public values are **not** migrated; re-save them with `PublicSave`.
 
 ---
 
@@ -227,9 +254,9 @@ Save a player's public mod data.
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `GUID` | string | Player's GUID |
-| `mod` | string | Mod name (will be prefixed with `Public.`) |
+| `mod` | string | Mod name (stored under `Public.<mod>`) |
 
-**Request Body**: The data to save as the player's public data for this mod.
+**Request Body**: The data (an object) to save as the player's public data for this mod. Echoed back on success.
 
 ---
 
@@ -239,14 +266,14 @@ Save a player's public mod data.
 
 Execute a MongoDB query against the Players collection.
 
-**Authentication**: Server auth only
+**Authentication**: Server auth only (a player token gets HTTP 401 `{ "Status": "Error", "Error": "Invalid Auth" }`)
 
 **Rate Limit**: Uses `RequestLimitQuery` (default 400 per 10 seconds)
 
 **URL Parameters**:
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `mod` | string | Mod name (used as the return column) |
+| `mod` | string | Mod name (used as the return column; `Public.<mod>` reads public data) |
 
 **Request Body**:
 ```json
@@ -262,16 +289,18 @@ Execute a MongoDB query against the Players collection.
 **Fields**:
 | Field | Type | Description |
 |-------|------|-------------|
-| `Query` | string | JSON-encoded MongoDB query |
-| `OrderBy` | string | JSON-encoded sort specification |
-| `MaxResults` | number | (Optional) Limit results |
-| `FixQuery` | number | If 1, prefixes fields with mod name |
-| `ReturnObject` | string | (Optional) Specific sub-field to return |
+| `Query` | string | JSON-encoded MongoDB query (must decode to an object). `{}` becomes `{ "<mod>": { "$exists": true } }` |
+| `OrderBy` | string | JSON-encoded sort specification (must decode to an object) |
+| `MaxResults` | number | (Optional) Limit results; `-1`/`0` = no limit |
+| `FixQuery` | number/boolean | If `1`/`true`, prefixes field keys with the mod name |
+| `ReturnObject` | string | (Optional) Dotted path inside the mod's data to return instead of the whole document |
 
 **FixQuery Behavior**:
-When `FixQuery: 1`, your query fields are automatically prefixed with the mod name. So `balance` becomes `EconomyMod.balance`.
+When `FixQuery: 1`, your query and sort field keys are automatically prefixed with the mod name. So `balance` becomes `EconomyMod.balance`. Only field keys are rewritten (`$and`/`$or`/`$nor` are recursed into; values are untouched).
 
-**Response Body**:
+Invalid JSON, a non-object, or a disallowed operator (`$where`, `$function`, `$accumulator`) is HTTP 400 `{ "Status": "Error", "Error": "...", "Count": 0, "Results": [] }`.
+
+**Response Body** (HTTP 200):
 ```json
 {
   "Status": "Success",
@@ -283,6 +312,8 @@ When `FixQuery: 1`, your query fields are automatically prefixed with the mod na
 }
 ```
 
+`Status` is `Empty` when nothing matched (documents without the mod key are skipped) and `Error` when the query failed.
+
 **Example Query - Top 10 Players by Balance**:
 ```json
 {
@@ -292,6 +323,20 @@ When `FixQuery: 1`, your query fields are automatically prefixed with the mod na
   "FixQuery": 1
 }
 ```
+
+---
+
+### POST /Player/Query/Update/:mod
+
+Update the mod's field on every player document matching a query.
+
+**Authentication**: Server auth only. A player token - even with `AllowClientWrite: true` - gets HTTP 200 `{ "Status": "NoPerms", "Error": "Player writes are limited to Objects", ... }`.
+
+**URL Parameters**: `mod` - the mod key to write under. `Public.<mod>` is allowed here (bulk-edit public data); the bare system fields `GUID`, `AUTH`, `Discord`, `Public`, `LastUpdate`, `_id` and `Discord.*` are rejected with HTTP 400 `Reserved mod name`.
+
+**Request Body**: as for [`/Object/Query/Update`](09_API_Endpoints_Object.md#post-objectqueryupdatemod) (`Query` object with `Query`/`OrderBy`/`FixQuery` strings, `Element`, `Operation`, `Value` as a JSON literal in a string).
+
+**Response Body** (HTTP 200): `{ "Status": "Success" | "Empty" | "Error", "Element": "...", "Mod": "...", "Count": n }`.
 
 ---
 
@@ -311,12 +356,11 @@ Delete a mod's data from a player document. **Note**: This removes only the mod'
 
 **Response Codes**:
 | Code | Meaning |
-|------|------------|
-| 200 | Mod data deleted successfully |
-| 404 | Player or mod data not found |
+|------|---------|
+| 200 | Deleted, or not found (see bodies below) |
 | 500 | Server error |
 
-**Response Body** (200):
+**Response Body** (deleted; no `Status` field, `UF_SUCCESS` on the mod):
 ```json
 {
   "success": true,
@@ -325,10 +369,11 @@ Delete a mod's data from a player document. **Note**: This removes only the mod'
 }
 ```
 
-**Response Body** (404):
+**Response Body** (not found; `UF_NOTFOUND` on the mod):
 ```json
 {
-  "error": "Player or mod data not found",
+  "Status": "NotFound",
+  "Error": "Player or mod data not found",
   "deleted": false
 }
 ```
@@ -351,7 +396,7 @@ Content-Type: application/json
 **Before Delete**:
 ```json
 {
-  "GUID": "76561198012345678",
+  "GUID": "k1Y3...",
   "Economy": { "balance": 5000 },
   "Reputation": { "score": 100 }
 }
@@ -360,7 +405,7 @@ Content-Type: application/json
 **After Delete** (Economy mod data removed):
 ```json
 {
-  "GUID": "76561198012345678",
+  "GUID": "k1Y3...",
   "Reputation": { "score": 100 }
 }
 ```
@@ -392,9 +437,11 @@ UF().db(PLAYER_DB).Delete("Economy", playerGUID, this, "OnPlayerDataDeleted");
 
 ## GUID Normalization
 
-The service automatically normalizes player identifiers:
-- If a raw 17-digit Steam ID is passed, it is hashed to a GUID (SHA-256 base64)
+The service automatically normalizes player identifiers on every route (including `/GetAuth`):
+- If a raw 17-digit Steam ID is passed, it is hashed to a GUID (SHA-256, base64 with `+`/`/` replaced by `-`/`_`)
 - If a GUID is passed, it is used as-is
+
+Player documents and player tokens always carry the hashed GUID.
 
 **Best practice**: Always use `GetIdentity().GetId()` from the DayZ mod, which already returns the correct GUID.
 
@@ -402,11 +449,10 @@ The service automatically normalizes player identifiers:
 
 ## Indexes
 
-The service automatically creates indexes on the Players collection:
-- `GUID` (unique)
-- `DiscordId` (for Discord linking)
-
-These ensure fast lookups by player ID or Discord ID.
+The service verifies these indexes on the Players collection on every boot:
+- `{ GUID: 1 }` unique
+- `{ GUID: 1, AUTH: 1 }`
+- `{ "Discord.id": 1 }` unique, partial (only documents whose `Discord.id` is a string) - for Discord link lookups
 
 ---
 
@@ -417,22 +463,24 @@ These ensure fast lookups by player ID or Discord ID.
 // Load player balance
 POST /Player/Load/76561198012345678/Economy
 
-// Deduct balance safely
+// Deduct balance safely (both bounds required for validation)
 POST /Player/Transaction/76561198012345678/Economy
 {
   "Element": "balance",
   "Value": -500,
-  "Min": 0
+  "Min": 0,
+  "Max": 1000000000
 }
 ```
 
 ### Reputation System
 ```json
-// Add reputation
+// Add reputation, capped at 1000
 POST /Player/Transaction/76561198012345678/Reputation
 {
   "Element": "score",
   "Value": 10,
+  "Min": 0,
   "Max": 1000
 }
 ```
@@ -444,7 +492,7 @@ POST /Player/Update/76561198012345678/Inventory
 {
   "Element": "items",
   "Operation": "push",
-  "Value": "rare_weapon_001"
+  "Value": "\"rare_weapon_001\""
 }
 
 // Remove item from inventory
@@ -452,7 +500,7 @@ POST /Player/Update/76561198012345678/Inventory
 {
   "Element": "items",
   "Operation": "pull",
-  "Value": "rare_weapon_001"
+  "Value": "\"rare_weapon_001\""
 }
 ```
 
@@ -471,30 +519,24 @@ POST /Player/Query/Economy
 
 ## Error Handling
 
-**Error Response Format**:
-```json
-{
-  "error": "Error description"
-}
-```
+| HTTP | Body | When |
+|------|------|------|
+| 401 | `{ "Status": "NoAuth", "Error": "Unauthorized" }` | Missing/invalid auth (`Invalid Auth` envelope on the Query routes) |
+| 400 | `{ "Status": "Error", "Error": "Reserved mod name" }` | Reserved mod name in the URL |
+| 200 | `{ "Status": "Error", "Error": "Invalid update payload. ..." }` | Update missing `Element`/`Operation`/`Value` |
+| 200 | `{ "Status": "Error", "Error": "Invalid transaction payload. ..." }` | Transaction missing `Element`/`Value` (or only one of `Min`/`Max`) |
+| 413 | `{ "Status": "Error", "Error": "TooLarge" }` | Body over the caller's size tier |
+| 500 | `{ "error": "..." }` or `{ "Status": "Error", ... }` | Database or unexpected error |
 
-Or for transaction operations:
+Transaction-style envelope:
 ```json
 {
   "Status": "Error",
-  "ID": "76561198012345678",
+  "ID": "k1Y3...",
   "Mod": "Economy",
-  "Error": "Invalid transaction payload"
+  "Error": "Out of Range"
 }
 ```
-
-**Common Errors**:
-| Error | Cause |
-|-------|-------|
-| `Player or mod data not found` | GUID doesn't exist or has no data for this mod |
-| `Invalid Auth` | Authentication failed |
-| `Invalid transaction payload` | Missing `Element` or `Value` in transaction request |
-| `Invalid update payload` | Missing required fields in update request |
 
 ## Tags
 `operators`, `api`, `endpoints`, `players`, `database`, `reference`, `doc-usage`

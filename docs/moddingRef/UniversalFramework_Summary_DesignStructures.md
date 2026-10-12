@@ -7,7 +7,7 @@ A summary of Universal API and it's uses and what other context's exsist
 
 The Universal Framework (UFramework) is a backend service integration for DayZ modding that provides cloud-based database, Discord integration, AI chat, messaging queues, and utility services. It connects a DayZ Enforce Script mod (`_UFramework`) to a Node.js REST API service (`UFServerServiceV2`) backed by MongoDB. All operations are asynchronous using callbacks.
 
-Access all features through the `UF()` singleton: `UF().db()` for database, `UF().ds()` for Discord, `UF().AI()` for AI chat, `UF().Msg()` for message queues, `UF().globals()` for global state, `UF().Api()` for external APIs, and `UF().Cron()` for scheduled tasks. Two database types exist: `OBJECT_DB` for shared data and `PLAYER_DB` for player-specific data. Configuration loads from `$profile:UF/UFramework.json` with ServerURL, ServerID, and ServerAuth fields.
+Access all features through the `UF()` singleton: `UF().db()` for database, `UF().ds()` for Discord, `UF().AI()` for AI chat, `UF().Msg()` for message queues, `UF().globals()` for global state, `UF().api()` for external APIs, and `UF().Cron()` for scheduled tasks. Two database types exist: `OBJECT_DB` for shared data and `PLAYER_DB` for player-specific data. Configuration loads from `$profile:UF/UFramework.json` with ServerURL, ServerID, and ServerAuth fields.
 
 ### Status Checks
 
@@ -115,7 +115,7 @@ AI chat system using OpenAI integration. `UFAIChatAgent` for simple string respo
 Knowledge Base integration for document-backed AI responses. Attach a KB to agents with `SetKBId()`. Automatic vector search for relevant documents. KB Manager UI for document upload. REST API for embedding generation and search. Supports PDF, TXT, MD, and DOCX files.
 
 ### AIVoice.md
-Text-to-Speech via OpenAI. Use `UF().Api().TTSGenerate()` with `UTTSMessage` objects, `TTSStatus()` to check completion, `TTSDownload()` to save audio. Voice constants in `UTTSVoice` class. Files saved to `$saves:{id}.mp4`.
+Text-to-Speech via OpenAI. Use `UF().api().TTSGenerate()` with `UTTSMessage` objects, `TTSStatus()` to check completion, `TTSDownload()` to save audio. Voice constants in `UTTSVoice` class. Files saved to `$saves:{id}.mp4`.
 
 ### MessageQueues.md
 Message queue system for async communication. `UQueueHandler<T>` for typed message handling, `UFMsgEndpoint` for raw operations. Supports send/receive/peek patterns, named queues, and automatic polling with configurable intervals.
@@ -142,7 +142,7 @@ Static helper functions in `UUtil` class. Player finding (FindPlayer, FindPlayer
 Logging system via `UFLog` static class. Methods: `UFLog.Info()`, `UFLog.Debug()`, `UFLog.Err()`. Extend `ULoggerBase` for custom categories. Server-side file logging to `$profile:`. Configure levels with `SetLogLevels()`.
 
 ### API.md
-External service integrations via `UF().Api()`. Steam server queries (`SteamQuery()` returns `UFServerStatus`), cryptocurrency prices (`CryptoPrice()`, `CryptoConvert()`, `Crypto()`), random numbers (`RandomNumbers()`), and TTS functions.
+External service integrations via `UF().api()`. Steam server queries (`SteamQuery()` returns `UFServerStatus`), cryptocurrency prices (`CryptoPrice()`, `CryptoConvert()`, `Crypto()`), random numbers (`RandomNumbers()`), and TTS functions.
 
 ### Context.md
 AI-friendly quick reference for documentation sections. Use to quickly identify which file covers a topic. Includes section lookup table, core concepts summary, and "when to use" decision guide.

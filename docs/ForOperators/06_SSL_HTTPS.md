@@ -157,9 +157,10 @@ Let's Encrypt provides free, automatically renewed SSL certificates.
 ### Requirements
 
 1. A domain name pointing to your server's public IP
-2. Port 80 accessible from the internet (for ACME challenges)
-3. Port 443 accessible from the internet (for HTTPS)
+2. Port 80 accessible from the internet (for ACME challenges); the service binds it on the configured `IP`
+3. Port 443 (or your `Port`) accessible from the internet (for HTTPS). If `Port` is not 443, the Discord OAuth redirect URI becomes `https://<Domain>:<Port>/discord/callback`
 4. Server must be publicly accessible (not localhost)
+5. `cpuCount: 1` - with several workers every worker runs its own ACME client
 
 ### Configuration
 

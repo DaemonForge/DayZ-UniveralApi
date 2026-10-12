@@ -1,231 +1,187 @@
 ﻿# API Endpoints - Discord
 
-All endpoints share the base URL: `http://<ServerIP>:<Port>/Discord`
+All endpoints share the base URL `https://<ServerIP>:<Port>/Discord`. Every API route is **POST** (the DayZ mod's REST client is POST-only); the only GET routes are the browser pages of the linking flow (`/Discord/:steamId`, `/Discord/login/:steamId`, `/Discord/steam`, `/Discord/callback`).
+
+**Rate Limit**: `RequestLimitQuery` (default 400 per 10 s) for the API routes; the browser pages are limited to 20 requests per 60 s per IP. Discord REST calls have a 10 s deadline and no retries; a rate-limit wait over 10 s is refused (`Error`).
+
+**Gate**: while the bot is not online every API route answers HTTP 200 `{ "Status": "NotSetup", "Error": "Discord Disabled" }` (not configured) or `{ "Status": "Error", "Error": "Discord Pending|Disconnected|Error" }`.
+
+**Status values**: every route answers HTTP 200 with a `Status`:
+
+| Status | Meaning |
+|--------|---------|
+| `Success` | Done |
+| `NotSetup` | The player has not linked a Discord account (or Discord is not configured; a stored `Discord.id` that is not a Discord snowflake counts as not linked) |
+| `NotFound` | Linked, but the user/role/channel does not exist in the guild (Discord errors 10003/10004/10007/10008/10011/10013/40032) |
+| `NoPerms` | The bot (or, for player calls, the player) lacks the Discord permission (50001/50013) |
+| `Error` | Any other failure; `Error` is a string |
+
+HTTP 401 only for a missing/invalid auth key; HTTP 500 only when the Discord client is not initialized or the database fails.
+
+**GUID**: every `:GUID` accepts a DayZ GUID or a SteamID64 (normalized).
+
+---
 
 ## Player Management
 
 ### POST /AddRole/:GUID
 Adds a Discord role to a player.
-- **URL**: `/Discord/AddRole/:GUID`
-- **Method**: `POST`
-- **Body**:
+- **Auth**: Server
+- **Body**: `{ "Role": "ROLE_ID" }` (must be a snowflake id)
+- **Response** (same shape for RemoveRole and Get):
   ```json
   {
-      "Role": "REPLACE_WITH_ROLE_ID"
-  }
-  ```
-- **Response**:
-  ```json
-  {
+      "GUID": "...",
       "Status": "Success",
       "Error": "",
       "Roles": ["ROLE_ID_1", "ROLE_ID_2"],
       "VoiceChannel": "VOICE_CHANNEL_ID",
-      "id": "DISCORD_USER_ID"
+      "id": "DISCORD_USER_ID",
+      "Username": "user",
+      "GlobalName": "Display Name",
+      "Avatar": "https://cdn.discordapp.com/avatars/..."
   }
   ```
+  `NotFound` when the role does not exist in the guild, `NoPerms` when the bot's role is below it.
 
 ### POST /RemoveRole/:GUID
 Removes a Discord role from a player.
-- **URL**: `/Discord/RemoveRole/:GUID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "Role": "REPLACE_WITH_ROLE_ID"
-  }
-  ```
+- **Auth**: Server
+- **Body**: `{ "Role": "ROLE_ID" }`
+- **Response**: as AddRole.
 
-### GET /Get/:GUID
+### POST /Get/:GUID
 Gets Discord information for a player, including their roles and current voice channel.
-- **URL**: `/Discord/Get/:GUID`
-- **Method**: `GET`
-- **Response**:
-  ```json
-  {
-      "Status": "Success", 
-      "Error": "",
-      "username": "User", 
-      "globalName": "Display Name", 
-      "Roles": ["..."],
-      "VoiceChannel": "..."
-  }
-  ```
+- **Auth**: Player or Server
+- **Body**: `{}`
+- **Response**: as AddRole (`Roles`, `VoiceChannel`, `id`, `Username`, `GlobalName`, `Avatar`).
 
-### GET /Check/:GUID
-Checks if a player has linked their Discord account.
-- **URL**: `/Discord/Check/:GUID`
-- **Method**: `GET`
-- **Response**:
-  ```json
-  {
-      "Status": "Success",
-      "HasDiscord": true
-  }
-  ```
+### POST /Check/:GUID
+Checks whether a player has linked their Discord account. No auth required (used by game clients before login).
+- **Response**: `{ "Status": "Success", "Error": "" }` linked; `{ "Status": "NotSetup", ... }` not linked; `{ "Status": "Error", "Error": "..." }` lookup failed.
 
-### GET /CheckRole/:GUID/:ROLEID
-Checks if a player has a specific role.
-- **URL**: `/Discord/CheckRole/:GUID/:ROLEID`
-- **Method**: `GET`
-- **Response**:
-  ```json
-  {
-      "Status": "Success",
-      "HasRole": true
-  }
-  ```
+### POST /CheckRole/:GUID/:ROLEID
+Checks whether a player has a specific role. No auth required.
+- **Response**: `{ "Status": "Success", "Error": "" }` has the role; `{ "Status": "NotFound", "Error": "User does not have role" }` linked but without it (or not in the guild); `{ "Status": "NotSetup" }` not linked; `{ "Status": "Error" }` failure.
 
 ### POST /SetNickname/:GUID
 Sets the player's nickname in the Discord server.
-- **URL**: `/Discord/SetNickname/:GUID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "Nickname": "New Name"
-  }
-  ```
+- **Auth**: Server
+- **Body**: `{ "Nickname": "New Name" }` (non-empty)
+- **Response**: `{ "Status": "Success" | "NotSetup" | "NoPerms" | "Error", "Error": "" }` (`NoPerms` for the owner or a higher role, `Error` for an over-long name). When the guild is unavailable (bot removed, wrong `Guild_Id`) this and the voice routes answer 200 `NoPerms`/`NotFound`/`Error`, never a 4xx.
 
 ### POST /Send/:GUID
 Sends a Direct Message (DM) to the player's Discord account.
-- **URL**: `/Discord/Send/:GUID`
-- **Method**: `POST`
-- **Body**: 
-  ```json
-  {
-      "Message": "Hello from the server!"
-  }
-  ```
-  *Note: Message can also be a Discord Embed object.*
+- **Auth**: Server
+- **Body**: `{ "Message": "Hello from the server!" }` (`Message` is a string)
+- **Response**: `{ "Status": "Success", "Error": "", "oid": "MESSAGE_ID" }`; `Status: "Error"` with `Cannot send messages to this user, they may have dm's blocked` when DMs are closed; `NotSetup` when not linked.
 
 ## Voice Management
 
 ### POST /Mute/:GUID
-Mutes or Unmutes the player in the specific voice channel.
-- **URL**: `/Discord/Mute/:GUID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "State": 1  // 1 = Mute, 0 = Unmute
-  }
-  ```
+Mutes or unmutes the player in their current voice channel.
+- **Auth**: Server
+- **Body**: `{ "State": 1 }` (`1` = mute, anything else = unmute)
+- **Response**: `{ "Status": "Success" | "NotFound" | "NoPerms" | "NotSetup" | "Error", "Error": "" }` (`NotFound`: player is not in a voice channel).
 
 ### POST /Kick/:GUID
 Kicks the player from their current voice channel.
-- **URL**: `/Discord/Kick/:GUID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "Text": "Optional reason"
-  }
-  ```
+- **Auth**: Server
+- **Body**: `{ "Text": "Optional reason" }`
+- **Response**: as Mute.
 
 ### POST /Move/:GUID/:ChannelID
 Moves the player to a different voice channel.
-- **URL**: `/Discord/Move/:GUID/:ChannelID`
-- **Method**: `POST`
-- **URL Parameters**:
-  - `GUID`: Player's Steam/Identity GUID.
-  - `ChannelID`: The ID of the generic voice channel to move them to.
+- **Auth**: Server
+- **URL Parameters**: `GUID` - player; `ChannelID` - target voice channel id.
+- **Response**: `{ "Status": "Success" | "Error" (channel missing) | "NotFound" (not in voice) | "NoPerms" (player may not join it) | "NotSetup", "Error": "" }`.
 
-### GET /GetChannel/:GUID
+### POST /GetChannel/:GUID
 Gets the ID of the voice channel the player is currently in.
-- **URL**: `/Discord/GetChannel/:GUID`
-- **Method**: `GET`
-- **Response**:
-  ```json
-  {
-      "Status": "Success",
-      "oid": "CHANNEL_ID"
-  }
-  ```
+- **Auth**: Player or Server
+- **Response**: `{ "Status": "Success", "Error": "", "oid": "CHANNEL_ID" }`; `{ "Status": "NotFound", "oid": "" }` when not in a channel; `NotSetup` when not linked.
 
 ## Channel Management
 
 ### POST /Channel/Create
-Creates a new Grid/Group channel (Text + Voice).
-- **URL**: `/Discord/Channel/Create`
-- **Method**: `POST`
+Creates one channel.
+- **Auth**: Server
 - **Body**:
   ```json
   {
       "Name": "New Channel",
-      "Type": 0, // 0 = Text, 2 = Voice
-      "Category": "CATEGORY_ID", // Optional
-      "UserLimit": 5 // Optional (Voice only)
-  }
-  ```
-
-### POST /Channel/Edit/:ChannelID
-Edits an existing channel.
-- **URL**: `/Discord/Channel/Edit/:ChannelID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "Reason": "Roleplay purpose",
       "Options": {
-          "name": "New Name",
-          "userLimit": 10
+          "type": "voice",
+          "parent": "CATEGORY_ID",
+          "topic": "",
+          "userLimit": 5,
+          "position": -1,
+          "rateLimitPerUser": -1,
+          "nsfw": false,
+          "permissionOverwrites": [
+              { "id": "ROLE_OR_USER_ID", "allow": ["ViewChannel"], "deny": ["SendMessages"] }
+          ]
       }
   }
   ```
+  `type` is `text` (default), `voice`, `category`, `news`/`announcement`, `stage` or `forum` (or the numeric discord.js `ChannelType`). Empty strings and negative numbers mean "unset"; overwrite permission names accept discord.js v14 names (`ViewChannel`) and the legacy `VIEW_CHANNEL` form; an overwrite without `type` is resolved to role or member automatically.
+- **Response**: `{ "Status": "Success", "Error": "", "oid": "NEW_CHANNEL_ID" }` (`oid: "0"` on failure).
 
-### DELETE /Channel/Delete/:ChannelID
+### POST /Channel/Edit/:ChannelID
+Edits an existing channel.
+- **Auth**: Server
+- **Body**: `{ "Reason": "Roleplay purpose", "Options": { "name": "New Name", "userLimit": 10, ... } }` (same `Options` keys as Create)
+- **Response**: `{ "Status": "Success" | "NotFound" | "NoPerms" | "Error", "Error": "", "oid": "CHANNEL_ID" }`.
+
+### POST /Channel/Delete/:ChannelID
 Deletes a channel.
-- **URL**: `/Discord/Channel/Delete/:ChannelID`
-- **Method**: `DELETE`
+- **Auth**: Server
+- **Body**: `{ "Reason": "optional" }`
+- **Response**: as Edit.
 
 ### POST /Channel/Send/:ChannelID
-Sends a message to a specific channel.
-- **URL**: `/Discord/Channel/Send/:ChannelID`
-- **Method**: `POST`
-- **Body**:
-  ```json
-  {
-      "Message": "Message content"
-  }
-  ```
+Sends a message to a channel.
+- **Auth**: Player or Server. A player must be linked and have `ViewChannel` + `SendMessages` in that channel; players cannot ping `@everyone`/`@here`/roles unless they hold `MentionEveryone`.
+- **Body**: `{ "Message": "Message content" }` (sent as plain text)
+- **Response**: `{ "Status": "Success", "Error": "", "oid": "MESSAGE_ID" }`; `NoPerms` (`oid: "0"`) when the player lacks permission; `NotFound` when the channel (or the player's Discord member) is not found.
 
-### GET /Channel/Messages/:ChannelID
-Fetches the last 50 messages from a channel.
-- **URL**: `/Discord/Channel/Messages/:ChannelID`
-- **Method**: `GET`
+### POST /Channel/Messages/:ChannelID
+Fetches recent messages from a channel.
+- **Auth**: Player or Server. A player must be linked and have `ViewChannel` + `ReadMessageHistory` in that channel.
+- **Body**: `{ "Limit": 50, "Before": "MESSAGE_ID", "After": "MESSAGE_ID" }` - `Limit` is capped at 100; `Before`/`After` are optional snowflakes.
 - **Response**:
   ```json
   {
       "Status": "Success",
+      "Error": "",
       "Messages": [
           {
               "id": "MSG_ID",
-              "content": "Hello",
-              "author": { "username": "User", "id": "..." }
+              "AuthorId": "DISCORD_USER_ID",
+              "AuthorGUID": "linked player GUID or empty",
+              "AuthorName": "server nickname / display name",
+              "RepliedTo": "MSG_ID or empty",
+              "Embed": { "...first embed or null..." },
+              "Content": "Hello",
+              "ChannelId": "CHANNEL_ID",
+              "TimeStamp": 1736607000
           }
       ]
   }
   ```
+  `TimeStamp` is in **seconds**. `Messages` is `[]` on `NoPerms` / `NotFound` / `Error`.
 
 ### POST /Channel/Invite/:ChannelID
 Creates an invite link for a channel.
-- **URL**: `/Discord/Channel/Invite/:ChannelID`
-- **Method**: `POST`
+- **Auth**: Server
 - **Body**:
   ```json
   {
-      "maxAge": 86400,
-      "maxUses": 1
+      "Options": { "maxAge": 86400, "maxUses": 1, "unique": true, "reason": "API requested invite" }
   }
   ```
-- **Response**:
-  ```json
-  {
-      "Status": "Success",
-      "Invite": "https://discord.gg/..."
-  }
-  ```
+  Defaults: `maxAge` 86400 s, `maxUses` 0 (unlimited), `unique` true.
+- **Response**: `{ "Status": "Success", "Error": "", "oid": "INVITE_CODE", "url": "https://discord.gg/INVITE_CODE" }`; `Status: "Error"` for channel types that cannot be invited to; `NotFound` for an unknown channel.
 
 ## Tags
 `operators`, `api`, `endpoints`, `discord`, `integration`, `reference`, `doc-usage`

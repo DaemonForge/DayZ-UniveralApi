@@ -170,6 +170,10 @@ Add the following to your `config.json`:
 
 > Leave `Certificate` and `CertificateKey` as empty strings to use the built-in self-signed certificate.
 
+> Every request reaches the service from the local `cloudflared` process. With `Tunnel.enabled` the service trusts forwarding headers from that loopback peer automatically (right-most `X-Forwarded-For`, else `CF-Connecting-IP`), so each player gets their own rate-limit bucket and the Discord sign-up gate sees the real IP. You do not need `TrustProxyHeaders` for the tunnel; headers from any other peer are ignored.
+
+The token is passed to `cloudflared` through the `TUNNEL_TOKEN` environment variable, not on its command line, so it does not appear in `ps` output.
+
 ---
 
 ## Step 5 — Configure the DayZ Mod

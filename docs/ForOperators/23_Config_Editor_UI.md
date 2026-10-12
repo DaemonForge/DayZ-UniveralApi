@@ -40,7 +40,7 @@ Configure the MongoDB connection settings.
 | Field | Description |
 |-------|-------------|
 | **DB Server** | MongoDB connection string (e.g., `mongodb://localhost:27017`) |
-| **Database Name** | Name of the database to use (e.g., `UniversalApi`) |
+| **Database Name** | Name of the database to use (default `DayZ`; a V1 database can be reused, see [Upgrading from V1](01_Installation.md#upgrading-from-v1-universal-api)) |
 
 **Examples:**
 ```
@@ -124,6 +124,8 @@ Configure OpenAI API for AI-powered features.
 |-------|-------------|
 | **API Key** | Your OpenAI API key (starts with `sk-`) |
 | **Enable Prompt Protection** | Adds protection against prompt injection attacks in system prompts |
+| **Request Timeout (seconds)** | Per-call deadline for OpenAI requests (`RequestTimeoutSeconds`, default 60) |
+| **Skip Periodic Check** | Disables the 10-minute OpenAI re-check (`SkipCheck`); the boot check still runs |
 
 > **See Also**: [AI Features](15_AI_Features.md) for complete AI documentation.
 
@@ -132,6 +134,16 @@ Configure OpenAI API for AI-powered features.
 ### Advanced
 
 Advanced settings for fine-tuning the service.
+
+#### Service
+
+| Field | Description |
+|-------|-------------|
+| **Skip DB Index Creation** | `SkipIndexCreation` - skip the every-boot index verification (the old **Create DB Indexes** toggle is gone; indexes are verified on every boot) |
+| **Log / Message / Chat Retention (days)** | `LogRetentionDays`, `MessageRetentionDays`, `ChatRetentionDays`; `0` keeps forever |
+| **Worker Processes** | `cpuCount` - headless installs only; the desktop app always runs one process |
+
+Saving writes only the fields this form shows and merges them over the file on disk, so keys the UI does not expose (`AllowClientWrite`, `RequestLimit*`, `Translate`, ...) are preserved. The app is single-instance: launching it again focuses the running window.
 
 #### Discord Restrictions
 

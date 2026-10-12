@@ -24,7 +24,7 @@ g_Handler.SaveSecure("Stash_042", stashData, access, this, "OnSaved");
 g_Handler.SetAccess("Stash_042", access, this, "OnAccessSet");
 ```
 
-**Queries just work.** A client calling `Query()` automatically receives only the objects it may see - no client-side changes needed. A denied `Load()` returns `UF_UNAUTHORIZED`.
+**Queries just work.** A client calling `Query()` automatically receives only the objects it may see - no client-side changes needed. A denied `Load()` from a client returns `UF_EMPTY` with no data: the object is hidden exactly as in `Query()` results (servers always bypass access checks).
 
 ### Method Signatures
 
@@ -244,7 +244,7 @@ void OnQueryResult(int cid, int status, string oid, UDBQueryResult<MyPlayerData>
 | `$in` | `{ "field": { "$in": [1,2,3] } }` | In array |
 | `$nin` | `{ "field": { "$nin": [1,2] } }` | Not in array |
 | `$exists` | `{ "field": { "$exists": true } }` | Field exists |
-| `$regex` | `{ "field": { "$regex": "pattern" } }` | Regex match |
+| `$regex` | `{ "field": { "$regex": "pattern" } }` | Regex match. Client (player-token) queries accept simple patterns only: plain text, `^prefix`, `suffix$`, classes, alternation and at most one `*`/`+`; server queries are unrestricted |
 
 ### Query Examples
 

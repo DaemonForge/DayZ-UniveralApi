@@ -44,6 +44,8 @@
 UDBHandler<Class T>(string mod, int database = PLAYER_DB);
 ```
 
+> **Reserved mod names (PLAYER_DB):** the mod name is the key your data is stored under in the player document, so `GUID`, `AUTH`, `Discord`, `Public`, `LastUpdate`, `_id`, names starting with `$` and dotted forms of these (`Discord.id`) are rejected by the service with HTTP 400 (`UF_CLIENTERROR`). Pick a unique mod name.
+
 ### Example
 
 ```enforce

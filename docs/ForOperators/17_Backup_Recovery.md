@@ -242,6 +242,10 @@ mongosh --eval "db.getSiblingDB('DayZ_restore').dropDatabase()"
 
 ## Data Migration
 
+### Upgrading a V1 (Universal API) database
+
+Take a full `mongodump` **before** the first V2 boot: the service rewrites every `Objects` document (`Data` -> `data`), builds unique indexes, and - if `LogRetentionDays`/`MessageRetentionDays`/`ChatRetentionDays` are set - deletes rows older than those windows. Details: [Upgrading from V1](01_Installation.md#upgrading-from-v1-universal-api).
+
 ### Migrating to New Server
 
 1. **On Old Server**:

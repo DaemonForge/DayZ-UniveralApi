@@ -237,7 +237,7 @@ ss -tlnp | grep 443
 curl -k https://localhost:443/Status
 
 # Test with auth token
-curl -k -H "Authorization: Bearer YOUR_TOKEN" https://localhost:443/Status
+curl -k -H "Auth-Key: YOUR_TOKEN" https://localhost:443/Status
 ```
 
 ---
@@ -420,6 +420,8 @@ sudo systemctl start ufserverservice
     "ServerAuth": ["your-auth-token-here"]
 }
 ```
+
+The service fills in every other key with its default on the first start (`cpuCount: 1`, `LogRetentionDays: 0` for an existing file, `TrustProxyHeaders: false`, ...). Behind the Cloudflare tunnel or the ufapi proxy add `"TrustProxyHeaders": true`. If the service refuses to start with `Could not parse existing config`, fix the JSON - it is never regenerated. Full reference: [Service Configuration](02_ServiceConfiguration.md).
 
 **With Discord:**
 ```json

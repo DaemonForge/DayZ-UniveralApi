@@ -61,6 +61,9 @@ static int GetDateInt();
 
 // Get days since Jan 1, 1970 (UTC)
 static int GetUTCDateInt();
+// Changed in v2: the date/unix helpers return the exact count since 1970-01-01. Older builds returned one
+// day (86400 s) more in years where year % 4 != 1 (2026-2028), so values persisted by an older build are
+// one day ahead: subtract 1 (or 86400) once when migrating, or tolerate a one-day gap.
 
 // Get date string "YYYY-MM-DD"
 static string GetDateStamp();
@@ -272,7 +275,7 @@ void LogPlayerAction(PlayerIdentity identity, string action) {
     string serverName = UF().GetServerID();
     string logMsg = "[" + serverName + "] " + identity.GetName() + ": " + action;
     
-    UF().Logger().Log(logMsg);
+    UFLog.Info(logMsg);
 }
 ```
 

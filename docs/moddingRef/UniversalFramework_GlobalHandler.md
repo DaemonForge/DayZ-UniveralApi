@@ -29,6 +29,8 @@ UDBGlobalEndpoint globals = UF().globals();
 
 > **Note:** Players can read global state but cannot modify it. All writes are server-only.
 
+> **Save replaces the stored document.** `Save()` writes the whole JSON you pass in one atomic operation; keys missing from it are removed from the database. Use `Update()` or `Transaction()` for partial changes. `Update()`/`Transaction()` on a mod that has never been saved return `UF_NOTFOUND`.
+
 ## Save Operations
 
 ### Save Full State
@@ -182,7 +184,7 @@ UF().globals().Transaction("MyMod", "Economy", 500,
 
 void OnEconomyUpdate(int cid, int status, string oid, UDBTransactionResponse resp) {
     if (status == UF_SUCCESS && resp) {
-        Print("New economy value: " + resp.NewValue);
+        Print("New economy value: " + resp.Value);
     }
 }
 ```

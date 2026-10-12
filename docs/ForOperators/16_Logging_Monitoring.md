@@ -46,7 +46,7 @@ Example:
 - `UF-2025-01-11.log`
 - `UF-2025-01-10.log`
 
-They are rotated daily and kept for 30 days.
+They are rotated daily and kept for 30 days. Set `"LogToFile": false` in `config.json` to log to the console only.
 
 ---
 
@@ -65,20 +65,24 @@ You can set the log verbosity in `config.json` (Optional):
 **Available Levels**:
 1. `error` (Least verbose)
 2. `warn`
-3. `info` (Default)
+3. `info`
 4. `debug` (Most verbose)
 
 **Default Behavior**:
-- **Packaged Builds (Production)**: Defaults to `debug` to assist with troubleshooting issues in the field.
-- **Source/Dev Installs**: Defaults to `info` (or `LogLevel` from config).
+- **Packaged Builds (Production)**: Defaults to `info`.
+- **Source/Dev Installs** (`node bin.js`, `electron .`): Defaults to `debug`.
 
-To reduce log size in production, set `"LogLevel": "info"` or `"error"`.
+The file transport uses the same level as the console. To trace requests, add `"debug": 1` (every request URL) or `"debug": 2` (also an 8-hex fingerprint of the auth key; keys and tokens themselves are never logged).
 
 ### Log Rotation Settings
 - **Rotation**: Daily
 - **Max Size**: 128MB per file
 - **Max Files**: 30 Days retention
 - **Zipped**: No
+
+### Database Log Retention (`/Logger` entries)
+
+Entries posted by the mod to `/Logger` are stored in the `Logs` collection. `LogRetentionDays` in `config.json` controls their TTL: `0` = keep forever (the default for an existing config), `30` on a fresh install. Setting a value deletes every stored entry older than the window shortly after the next boot - back up first if you need them. See [Service Configuration](02_ServiceConfiguration.md#retention).
 
 ---
 
@@ -132,11 +136,15 @@ warn: [DB] Connection slow
 
 | Message | Meaning | Action |
 |---------|---------|--------|
-| `Server started on Port...` | Service is running | None |
-| `MongoDB Connected` | DB connection successful | None |
-| `Discord Bot Ready` | Discord bot is online | None |
-| `RateLimit reached` | Client hitting API too fast | Check client/mod loop frequency |
-| `Greenlock ...` | SSL Certificate activity | informational |
+| `[App] API Webservice started` / `[WebServer] Server started` | Service is listening (`address`, `port`) | None |
+| `Database indexes verified` | Boot index check passed | None |
+| `Migrated N V1 object document(s) to the V2 field layout` | One-time V1 database upgrade | None |
+| `RateLimit reached - possible DDoS attack or need to increase request limit` | Client hitting API too fast | Check client/mod loop frequency, whitelist the game server |
+| `[App] Worker died, restarting` | Cluster worker crashed; re-forked after backoff | Check the preceding error |
+| `Could not parse existing config` | `config.json` invalid; service stopped without overwriting it | Fix the JSON |
+| `Greenlock ...` / `Let's Encrypt event` | SSL Certificate activity | informational |
+
+The full list is in the [Error Codes Reference](22_Error_Codes_Reference.md).
 
 ## Tags
 `operators`, `logging`, `monitoring`, `health-check`, `alerts`, `reference`, `doc-usage`

@@ -75,7 +75,7 @@ In `config.json`, configure multiple auth tokens:
 ```
 
 **ServerAuth**: Array of authentication tokens
-**ServerAuthLabels**: Descriptive labels (for logging/management)
+**ServerAuthLabels**: one label per key. A unique, non-empty label is the server's identity in logs and for message-queue read pointers - keep it unique and stable (see [Read Pointers](12_API_Endpoints_Messages.md#read-pointers))
 
 ### Per-Server Mod Configuration
 
@@ -213,6 +213,8 @@ UF().Msg().Write("CrossServer", "Events", eventData, this, "OnWritten");
 UF().Msg().Read("CrossServer", "Events", 10, this, "OnEvents");
 ```
 
+Each server keeps its own read pointer **per auth key**, so with one `ServerAuth` entry per DayZ server every server receives every event once. Servers that share a key share a pointer and compete for the same messages - another reason to give each server its own token.
+
 ---
 
 ## Load Balancing Considerations
@@ -245,7 +247,7 @@ Enable clustering for multi-core utilization:
 }
 ```
 
-This spawns worker processes to handle requests.
+This spawns worker processes to handle requests (headless `bin.js` starts only; the Electron app is always one process). The default is `1`; `0` means one worker per core. Rate limits are counted per worker, and every worker logs in to Discord - keep `1` when the bot or Let's Encrypt is enabled. See [Clustering](02_ServiceConfiguration.md#clustering-multi-core).
 
 ### Resource Planning
 
