@@ -1,8 +1,12 @@
 // models/object.js
 
-const { buildUpdateDoc, processValue, createLogger } = require('../utils');
+const { buildUpdateDoc, processValue, createLogger, getByPath } = require('../utils');
 const { getDb } = require('./db');
 const logger = createLogger(global.logger, 'db.object');
+
+// find() cannot project an array index ("data.arr.0" comes back as arr: []), so project up to the
+// first numeric segment and read the full path with getByPath.
+const projectPath = (field) => ({ [field.split(/\.\d+(?=\.|$)/)[0]]: 1 });
 
 /**
  * Returns the "Objects" collection using the shared pooled connection.
@@ -43,17 +47,14 @@ async function getObject(ObjectId, Mod) {
  * @param {string} ObjectId - The object's ID.
  * @param {string} Mod - The object's Mod.
  * @returns {Promise<Object|undefined>} - The full document, or undefined if not found.
+ *   DB errors THROW (the route answers 500): swallowing them to undefined made a Mongo blip look like
+ *   a missing object, so a server Load inserted its defaults over the real document.
  */
 async function getObjectFull(ObjectId, Mod) {
   const collection = await getCollection();
-  try {
-    const object = await collection.findOne({ ObjectId, Mod });
-    logger.debug(`[DB][GETFULL][${Mod}] Object lookup`, { ObjectId, Mod, found: !!object });
-    return object || undefined;
-  } catch (err) {
-    logger.error(`[DB][GETFULL] Error in getObjectFull: ${err.message}`, { error: err, ObjectId, Mod });
-    return undefined;
-  }
+  const object = await collection.findOne({ ObjectId, Mod });
+  logger.debug(`[DB][GETFULL][${Mod}] Object lookup`, { ObjectId, Mod, found: !!object });
+  return object || undefined;
 }
 
 /**
@@ -101,46 +102,29 @@ async function objectExist(ObjectId, Mod) {
 }
 
 /**
- * Inserts a new object document into the Objects collection.
+ * Creates the object document if it does not exist yet and returns the STORED document either way.
+ * One atomic $setOnInsert upsert on the unique {ObjectId, Mod} index replaces the old count-then-insert:
+ * concurrent first Loads of the same id used to answer 500 (E11000) for all but one caller, and on a
+ * legacy DB without the unique index they duplicated the object permanently.
  * @param {string} ObjectId - The object's ID.
  * @param {string} Mod - The object's Mod.
- * @param {Object} doc - The document to insert.
- * @returns {Promise<Object>} - The result of the insert operation.
+ * @param {Object} doc - The data to store when the object is new.
+ * @returns {Promise<Object>} - The stored document envelope ({ ObjectId, Mod, data, ... }).
  */
 async function newObject(ObjectId, Mod, doc) {
   const collection = await getCollection();
+  const query = { ObjectId, Mod };
   try {
-    // Check if already exists BEFORE inserting
-    const existingCount = await collection.countDocuments({ ObjectId, Mod });
-    if (existingCount > 0) {
-      logger.error(`[DB][NEW][${Mod}] CRITICAL: Attempted to insert DUPLICATE object!`, {
-        ObjectId,
-        Mod,
-        existingCount,
-        doc: JSON.stringify(doc)
-      });
-      throw new Error(`Object ${ObjectId} for mod ${Mod} already exists! Refusing to create duplicate.`);
-    }
-    
-    logger.info(`[DB][NEW][${Mod}] Inserting NEW object`, { ObjectId, Mod, timestamp: new Date().toISOString() });
-    
-    const result = await collection.insertOne({
-      ObjectId,
-      Mod,
-      data: doc
-    });
-    
-    logger.info(`[DB][NEW][${Mod}] Object INSERTED successfully`, {
-      ObjectId,
-      Mod,
-      insertedId: result.insertedId,
-      timestamp: new Date().toISOString()
-    });
-    
-    return result;
+    const result = await collection.findOneAndUpdate(query, { $setOnInsert: { ObjectId, Mod, data: doc } },
+      { upsert: true, returnDocument: 'after', includeResultMetadata: true });
+    logger.info(`[DB][NEW][${Mod}] Object ensured`, { ObjectId, Mod, created: !result.lastErrorObject?.updatedExisting });
+    return result.value;
   } catch (err) {
-    logger.error(`[DB][NEW][${Mod}] Error in newObject: ${err.message}`, { error: err, ObjectId, Mod, stack: err.stack });
-    throw err;
+    if (err.code !== 11000) {
+      logger.error(`[DB][NEW][${Mod}] Error in newObject: ${err.message}`, { error: err, ObjectId, Mod });
+      throw err;
+    }
+    return await collection.findOne(query); // a concurrent Load/Save won the insert: hand back what it stored
   }
 }
 
@@ -155,40 +139,18 @@ async function newObject(ObjectId, Mod, doc) {
 async function updateObject(ObjectId, Mod, updateDoc, options = {}) {
   const collection = await getCollection();
   try {
-    // Check what exists before updating
-    const existingCount = await collection.countDocuments({ ObjectId, Mod });
-    const isUpsert = options.upsert === true;
-    
-    logger.info(`[DB][UPDATE][${Mod}] Updating object`, {
-      ObjectId,
-      Mod,
-      existingCount,
-      isUpsert,
-      willCreate: isUpsert && existingCount === 0,
-      timestamp: new Date().toISOString()
-    });
-    
-    if (existingCount > 1) {
-      logger.error(`[DB][UPDATE][${Mod}] CRITICAL: MULTIPLE DUPLICATES DETECTED in database!`, {
-        ObjectId,
-        Mod,
-        duplicateCount: existingCount
-      });
-    }
-    
+    // No pre-count: the unique {ObjectId, Mod} index is the duplicate guard, and the extra read per
+    // Save only fed a log line.
     const result = await collection.updateOne({ ObjectId, Mod }, updateDoc, options);
-    
+
     logger.info(`[DB][UPDATE][${Mod}] Update completed`, {
       ObjectId,
       Mod,
       matchedCount: result.matchedCount,
       modifiedCount: result.modifiedCount,
-      upsertedCount: result.upsertedCount,
-      wasCreated: result.upsertedCount === 1,
-      wasUpdated: result.matchedCount === 1,
-      timestamp: new Date().toISOString()
+      upsertedCount: result.upsertedCount
     });
-    
+
     return result;
   } catch (err) {
     logger.error(`[DB][UPDATE][${Mod}] Error in updateObject: ${err.message}`, { error: err, ObjectId, Mod, stack: err.stack });
@@ -257,10 +219,11 @@ async function runObjectTransaction(data, ObjectId, Mod) {
     const fieldPath = `data.${data.Element}`;
     const update = { $inc: { [fieldPath]: data.Value } };
   
-    const result = await collection.updateOne(query, update, { upsert: false });
-    if (result.matchedCount >= 1 || result.upsertedCount >= 1) {
-      const doc = await collection.findOne(query, { projection: { [fieldPath]: 1 } });
-      let newValue = doc && doc.data ? doc.data[data.Element] : undefined;
+    // Return the value THIS increment produced, not a later re-read (concurrent transactions all
+    // reported the same final value, so a mod using the result as a sequence handed out duplicates).
+    const doc = await collection.findOneAndUpdate(query, update, { returnDocument: 'after', projection: projectPath(fieldPath) });
+    if (doc) {
+      const newValue = getByPath(doc, fieldPath); // dotted Element ("Accounts.alice") comes back nested
       logger.info(`Transaction successful for field '${data.Element}'`, {
         ObjectId,
         Mod,
@@ -307,11 +270,11 @@ async function runValidatedObjectTransaction(data, ObjectId, Mod) {
     const result = await collection.findOneAndUpdate(
         filter,
         { $inc: { [fieldPath]: data.Value } },
-        { returnDocument: 'after', projection: { [fieldPath]: 1 } }
+        { returnDocument: 'after', projection: projectPath(fieldPath) }
     );
 
     if (result) {
-      const finalValue = result.data ? result.data[data.Element] : undefined;
+      const finalValue = getByPath(result, fieldPath); // dotted Element comes back nested
       logger.info(`Validated transaction successful for field '${data.Element}'`, {
         ObjectId,
         Mod,
@@ -323,10 +286,8 @@ async function runValidatedObjectTransaction(data, ObjectId, Mod) {
     }
 
     // The atomic update didn't match — determine why.
-    const doc = await collection.findOne(query, { projection: { [fieldPath]: 1 } });
-    const oldValue = (doc && doc.data && typeof doc.data[data.Element] !== "undefined")
-      ? doc.data[data.Element]
-      : undefined;
+    const doc = await collection.findOne(query, { projection: projectPath(fieldPath) });
+    const oldValue = getByPath(doc, fieldPath);
 
     if (typeof oldValue === "undefined") {
       logger.warn(`Validated transaction failed: Object or element '${data.Element}' not found`, { ObjectId, Mod });

@@ -4,9 +4,9 @@ const { Router } = require('express');
 const router = Router();
 
 const { requireServerAuth, requirePlayerOrServerAuth } = require('../auth/utils');
-const { updateObject, runObjectTransaction, runValidatedObjectTransaction, getObject, getObjectFull, setObjectAccess, newObject, updateObjectField, deleteObject } = require('../models/object');
+const { updateObject, runObjectTransaction, runValidatedObjectTransaction, getObjectFull, setObjectAccess, newObject, updateObjectField, deleteObject } = require('../models/object');
 const { getPlayer } = require('../models/player');
-const { makeObjectId, isEmpty, createLogger, tryConvertToObject, normalizeGuidList, validAccessRule, normalizeRuleOp, accessGrants } = require('../utils');
+const { makeObjectId, isEmpty, createLogger, parseWire, normalizeGuidList, validAccessRule, normalizeRuleOp, accessGrants } = require('../utils');
 const logger = createLogger(global.logger, 'c.object');
 
 // Mount the legacy query handler if needed
@@ -94,11 +94,12 @@ async function loadObject(req, res) {
                     data.ObjectId = ObjectId;
                     logger.info(`[LOAD][${mod}] Creating NEW object with generated ID`, { mod, ObjectId });
                 } else {
-                    logger.warn(`[LOAD][${mod}] Creating NEW object with PROVIDED ID (potential duplicate risk!)`, { mod, ObjectId, data: JSON.stringify(data) });
+                    logger.info(`[LOAD][${mod}] Creating NEW object with PROVIDED ID`, { mod, ObjectId });
                 }
-                await newObject(ObjectId, mod, data);
-                logger.info(`[LOAD][${mod}] NEW OBJECT CREATED via Load endpoint`, { mod, ObjectId, timestamp: new Date().toISOString() });
-                return res.status(200).json(data);
+                // Atomic create-if-missing: a concurrent first Load that lost the insert gets the winner's data,
+                // exactly what a later Load would return, instead of a 500.
+                const stored = await newObject(ObjectId, mod, data);
+                return res.status(200).json(stored?.data ?? data);
             } else {
                 logger.debug(`[LOAD][${mod}] Object not found, no creation (not server or no data)`, { mod, ObjectId, isServer: req.isServer });
                 return res.status(200).json(data);
@@ -114,7 +115,10 @@ async function loadObject(req, res) {
                 }
                 if (!accessGrants(doc, req.GUID, playerDoc)) {
                     logger.warn(`[LOAD][${mod}] Player not permitted for object`, { mod, ObjectId, GUID: req.GUID });
-                    return res.status(403).json({ Status: "NoPerms", Error: "Not permitted for this object" });
+                    // Answer exactly like a missing object (the caller's default body; "{}" -> UF_EMPTY), so a
+                    // player cannot tell "hidden" from "does not exist" by sending a non-empty default. A 403
+                    // arrived as UF_CLIENTERROR (indistinguishable from a bad request) and triggered a pointless auth renewal.
+                    return res.status(200).json(data);
                 }
             }
             logger.info(`[LOAD][${mod}] Object FOUND - returning existing data`, { mod, ObjectId, hasData: !!results });
@@ -133,36 +137,11 @@ async function saveObject(req, res) {
     let { ObjectId, mod } = req.params;
     const data = req.body;
     
-    // Enhanced logging for territory duplication debugging
-    logger.info(`[SAVE] Object save request started`, { 
-        mod, 
-        ObjectId, 
-        dataKeys: Object.keys(data || {}),
-        timestamp: new Date().toISOString()
-    });
-    
-    // Log full data if mod is FactionTerritories to trace duplicates
-    if (mod === 'FactionTerritories' || mod === 'Factions') {
-        logger.info(`[SAVE][${mod}] Full save data:`, { 
-            mod, 
-            ObjectId, 
-            fullData: JSON.stringify(data),
-            stackPreview: new Error().stack.split('\n').slice(2, 5).join('\n')
-        });
-    }
-    
+    logger.info(`[SAVE] Object save request started`, { mod, ObjectId, dataKeys: Object.keys(data || {}) });
+
     try {
-        // Check if object already exists BEFORE saving
-        const existingObject = await getObject(ObjectId, mod);
-        if (existingObject) {
-            logger.warn(`[SAVE][${mod}] DUPLICATE DETECTED - Object already exists!`, {
-                mod,
-                ObjectId,
-                existingData: JSON.stringify(existingObject),
-                newData: JSON.stringify(data)
-            });
-        }
-        
+        // No pre-read: updating an existing object is the normal Save, not a duplicate. The old
+        // getObject + WARN dumped both full documents into the log history on every save.
         if (ObjectId === "NewObject") {
             ObjectId = makeObjectId();
             data.ObjectId = ObjectId;
@@ -254,7 +233,7 @@ async function secureSaveObject(req, res) {
 
     logger.info(`[SECURESAVE][${mod}] Secure save request`, { mod, ObjectId });
 
-    if (isEmpty(Data) || typeof Data !== 'object') {
+    if (!Data || typeof Data !== 'object' || isEmpty(Data)) { // null slipped through isEmpty and stored data:null
         return res.status(400).json({ Status: "Error", Error: "Data object is required" });
     }
     const access = parseAccessBody(Access || {});
@@ -305,7 +284,7 @@ async function runSetAccess(req, res) {
         const found = await setObjectAccess(ObjectId, mod, access);
         if (!found) {
             logger.warn(`[SETACCESS][${mod}] Object not found`, { mod, ObjectId });
-            return res.status(404).json({ Status: "NotFound", Error: "Object not found", ID: ObjectId, Mod: mod });
+            return res.status(200).json({ Status: "NotFound", Error: "Object not found", ID: ObjectId, Mod: mod }); // 200 + Status like Update/Transaction, so the mod maps it to UF_NOTFOUND
         }
         return res.status(200).json({ Status: "Success", ID: ObjectId, Mod: mod });
     } catch (err) {
@@ -324,7 +303,7 @@ async function runUpdate(req, res) {
     logger.info(`Object update request`, { mod, ObjectId, element });
     try {
         const operation = data.Operation || "set";
-        const value = tryConvertToObject(data.Value);
+        const value = parseWire(data.Value); // JSON literal in a string (see UFDBEndpoint.Update docs)
         logger.debug(`Updating element: ${element} using operation: ${operation} with value: ${JSON.stringify(value)}`);
         const result = await updateObjectField(ObjectId, mod, element, operation, value);
         logger.debug(`updateObjectField result: ${JSON.stringify(result)}`);
@@ -346,7 +325,10 @@ async function runUpdate(req, res) {
  */
 async function runTransaction(req, res) {
     let { ObjectId, mod } = req.params;
-    const data = req.body;
+    const data = req.body || {};
+    if (typeof data.Element !== "string" || data.Element === "") { // would otherwise write data.undefined and answer Success
+        return res.status(200).json({ Status: "Error", Error: "Element is required", ID: ObjectId, Mod: mod, Value: 0, Element: "" });
+    }
     logger.info(`Object transaction request`, { mod, ObjectId });
     try {
         let response;
@@ -382,11 +364,8 @@ async function deleteObjectHandler(req, res) {
         
         if (!result.success || !result.deleted) {
             logger.warn(`[DELETE][${mod}] Object not found or not deleted`, { mod, ObjectId, result });
-            return res.status(404).json({ 
-                error: 'Object not found',
-                deleted: false,
-                deletedCount: 0
-            });
+            // 200 + Status like Update/Transaction: a 404 reaches the mod as UF_CLIENTERROR, never UF_NOTFOUND.
+            return res.status(200).json({ Status: "NotFound", Error: 'Object not found', deleted: false, deletedCount: 0 });
         }
         
         logger.info(`[DELETE][${mod}] Object deleted successfully`, { 

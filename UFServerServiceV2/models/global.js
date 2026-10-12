@@ -1,10 +1,13 @@
 // models/globals.js
 
-const { MongoClient } = require("mongodb");
-
-const { isArray, isObject, isEmpty, processValue, buildUpdateDoc, createLogger } = require("../utils");
+const { isArray, isObject, isEmpty, processValue, buildUpdateDoc, createLogger, getByPath } = require("../utils");
+const { getDb } = require('./db');
 
 const logger = createLogger(global.logger, 'db.global');
+
+// find() cannot project an array index ("Data.arr.0" comes back as arr: []), so project up to the
+// first numeric segment and read the full path with getByPath.
+const projectPath = (field) => ({ [field.split(/\.\d+(?=\.|$)/)[0]]: 1 });
 
 function normalizeId(id) {
   if (id && typeof id === 'object' && typeof id.toHexString === 'function') {
@@ -17,105 +20,38 @@ function normalizeId(id) {
 }
 
 /**
- * Connects to MongoDB and returns { client, collection } for the "Globals" collection.
+ * Returns the "Globals" collection from the shared pool (models/db). A per-call MongoClient
+ * used to be opened here, paying a full connect/SCRAM/close per Load and stalling 30 s on a DB blip.
  */
-async function getClientAndCollection() {
-  const client = new MongoClient(global.config.DBServer);
-  await client.connect();
-  const db = client.db(global.config.DB);
-  const collection = db.collection("Globals");
-  return { client, collection };
+async function getCollection() {
+  return (await getDb()).collection("Globals");
 }
 
 /**
- * Retrieves the global document for a given module.
- * If no document exists and defaultData is provided, it creates a new document.
+ * Retrieves the Data of a module's global document.
+ * A server caller with a non-empty default creates the document when it is missing - one atomic
+ * $setOnInsert upsert on the unique Globals.Mod index, so concurrent first loads all get the stored doc.
+ * Returns null when there is no document (player caller, or empty default). DB errors throw: the route
+ * answers 500 (UF_SERVERERROR), never "no data" that the mod would overwrite with its defaults.
  *
  * @param {string} mod - The module name.
  * @param {Object} [defaultData={}] - Optional default data to create a new document.
- * @returns {Promise<Object|null>} - The Data object from the global document or null.
+ * @param {boolean} [isServer=false]
+ * @returns {Promise<Object|null>}
  */
 async function getGlobal(mod, defaultData = {}, isServer = false) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const doc = await findGlobalDocument(collection, mod);
-    if (!doc) {
-      if (!isServer) {
-        logger.warn(`Global for module "${mod}" not found. Returning null.`, { mod });
-        return null;
-      }
-      logger.info(`Global for module "${mod}" not found. Creating new document.`, { mod, defaultData });
-      return await createGlobalDocument(collection, mod, defaultData);
-    } else {
-      logger.info(`Retrieved Global for module "${mod}".`, { mod });
-      return doc.Data;
-    }
-  } catch (err) {
-    logger.error(`Error in getGlobal: ${err.message}`, { mod, error: err });
-    return null;
-  } finally {
-    await client.close();
-  }
-}
-
-/**
- * Finds the global document for a given module.
- *
- * @param {Object} collection - The MongoDB collection.
- * @param {string} mod - The module name.
- * @returns {Promise<Object|null>} - The global document or null.
- */
-async function findGlobalDocument(collection, mod) {
+  const collection = await getCollection();
   const query = { Mod: mod };
-  return await collection.findOne(query);
-}
-
-/**
- * Creates a new global document for a given module if defaultData is provided.
- *
- * @param {Object} collection - The MongoDB collection.
- * @param {string} mod - The module name.
- * @param {Object} defaultData - The default data to create a new document.
- * @returns {Promise<Object|null>} - The newly created Data or null.
- */
-async function createGlobalDocument(collection, mod, defaultData) {
-  if (!isEmpty(defaultData)) {
-    const newDoc = { Mod: mod, Data: defaultData };
-    const result = await collection.insertOne(newDoc);
-    if (result.insertedId) {
-      logger.info(`Created new Global for module "${mod}".`, { mod, newDoc });
-      return defaultData;
+  if (isServer && !isEmpty(defaultData)) {
+    try {
+      const doc = await collection.findOneAndUpdate(query, { $setOnInsert: { Mod: mod, Data: defaultData } }, { upsert: true, returnDocument: 'after' });
+      return doc.Data ?? null;
+    } catch (err) {
+      if (err.code !== 11000) throw err; // a concurrent first save/load won the insert: read what it stored
     }
   }
-  logger.warn(`Default data is empty. Global for module "${mod}" was not created.`, { mod });
-  return null;
-}
-
-/**
- * Creates a new global document for a given module.
- * Assumes the caller has already verified that no document exists for this module.
- *
- * @param {string} mod - The module name.
- * @param {Object} rawData - Data to store.
- * @returns {Promise<Object|null>} - The newly created Data or null on failure.
- */
-async function newGlobal(mod, rawData) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const newDoc = { Mod: mod, Data: rawData };
-    const result = await collection.insertOne(newDoc);
-    if (result.insertedId) {
-      logger.info(`Created new Global for module "${mod}".`, { mod, newDoc });
-      return rawData;
-    }
-    logger.warn(`Failed to create new Global for module "${mod}".`, { mod });
-    return null;
-  } catch (err) {
-    logger.error(`Error in newGlobal: ${err.message}`, { mod, error: err });
-    return null;
-  } finally {
-    await client.close();
-  }
+  const doc = await collection.findOne(query);
+  return doc ? (doc.Data ?? null) : null;
 }
 
 /**
@@ -125,36 +61,29 @@ async function newGlobal(mod, rawData) {
  *   - Value: The value to update with.
  *   - Operation: Optional update operator (defaults to "set").
  *
- * Returns the updated field value if retrievable, true if updated, or null on failure.
+ * Returns true if a document matched, undefined if the module has no global yet, or null on failure
+ * (including an unknown operation, which buildUpdateDoc throws on).
  *
  * @param {string} mod - The module name.
  * @param {Object} rawData - Update instructions.
- * @returns {Promise<any|null>}
+ * @returns {Promise<true|undefined|null>}
  */
 async function updateGlobal(mod, rawData) {
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     const element = rawData.Element;
     const operation = rawData.Operation || "set";
-    const query = { Mod: mod };
-    const field = "Data." + element;
-    let value = processValue(rawData.Value);
-    let updateDoc = buildUpdateDoc("Data", element, operation, value);
-    console.log(updateDoc);
-    const result = await collection.updateOne(query, updateDoc, { upsert: false });
-    if (result.matchedCount >= 1 || result.upsertedCount >= 1) {
-      logger.info(`Updated Global field "${element}" for module "${mod}".`, { mod, element, updateDoc });
-      const doc = await collection.findOne(query, { projection: { [field]: 1 } });
-      return doc && doc.Data ? doc.Data[element] : true;
-    } else {
-      logger.warn(`Failed to update Global field "${element}" for module "${mod}".`, { mod, element });
-      return null;
+    const updateDoc = buildUpdateDoc("Data", element, operation, processValue(rawData.Value));
+    const result = await collection.updateOne({ Mod: mod }, updateDoc, { upsert: false });
+    if (result.matchedCount >= 1) {
+      logger.info(`Updated Global field "${element}" for module "${mod}".`, { mod, element, operation });
+      return true; // callers only test null (error) / undefined (no doc); the stored value may legitimately be null
     }
+    logger.warn(`Failed to update Global field "${element}" for module "${mod}".`, { mod, element });
+    return undefined; // no doc matched (controller answers NotFound); null stays 'error'
   } catch (err) {
     logger.error(`Error in updateGlobal: ${err.message}`, { mod, element: rawData?.Element, error: err });
     return null;
-  } finally {
-    await client.close();
   }
 }
 
@@ -164,21 +93,21 @@ async function updateGlobal(mod, rawData) {
  *   - Element: The field (within Data) to increment.
  *   - Value: The number to increment by.
  *
- * Returns the new value of the field, or null on failure.
+ * Returns the value THIS increment produced (findOneAndUpdate, not a re-read: concurrent
+ * increments used to all report the same final value), undefined if the module has no
+ * global yet, or null on failure.
  *
  * @param {string} mod - The module name.
  * @param {Object} rawData - Transaction instructions.
- * @returns {Promise<number|null>}
+ * @returns {Promise<number|undefined|null>}
  */
 async function transactionGlobal(mod, rawData) {
-  const { client, collection } = await getClientAndCollection();
+  const field = "Data." + rawData.Element;
   try {
-    const query = { Mod: mod };
-    const field = "Data." + rawData.Element;
-    const update = { $inc: { [field]: rawData.Value } };
-    await collection.updateOne(query, update, { upsert: false });
-    const doc = await collection.findOne(query, { projection: { [field]: 1 } });
-    const newValue = doc && doc.Data ? doc.Data[rawData.Element] : null;
+    const collection = await getCollection();
+    const doc = await collection.findOneAndUpdate({ Mod: mod }, { $inc: { [field]: rawData.Value } }, { returnDocument: 'after', projection: projectPath(field) });
+    if (!doc) return undefined; // no Globals doc for this mod yet (controller answers NotFound)
+    const newValue = getByPath(doc.Data, rawData.Element) ?? null; // "Data.a.b" comes back nested; undefined stays reserved for no doc
     logger.info(
       `Transaction on Global for module "${mod}": incremented "${rawData.Element}" by ${rawData.Value}. New value: ${newValue}`,
       { mod, field, incrementBy: rawData.Value, newValue }
@@ -187,55 +116,6 @@ async function transactionGlobal(mod, rawData) {
   } catch (err) {
     logger.error(`Error in transactionGlobal: ${err.message}`, { mod, error: err });
     return null;
-  } finally {
-    await client.close();
-  }
-}
-
-/**
- * Checks if a global document exists for a given module.
- *
- * @param {string} mod - The module name.
- * @returns {Promise<boolean>} - True if a global document exists; otherwise, false.
- */
-async function globalExist(mod) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const query = { Mod: mod };
-    const doc = await collection.findOne(query);
-    return !!doc;
-  } catch (err) {
-    logger.error(`Error in globalExist: ${err.message}`, { mod, error: err });
-    return false;
-  } finally {
-    await client.close();
-  }
-}
-
-/**
- * Retrieves the value of a specific field from the global document for a given module.
- *
- * @param {string} mod - The module name.
- * @param {string} field - The field name (within Data) to retrieve.
- * @returns {Promise<any|null>} - The field value or null if not found.
- */
-async function getGlobalField(mod, field) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const query = { Mod: mod };
-    const projection = { [`Data.${field}`]: 1 };
-    const doc = await collection.findOne(query, { projection });
-    if (doc && doc.Data && Object.prototype.hasOwnProperty.call(doc.Data, field)) {
-      logger.info(`Retrieved field "${field}" from Global for module "${mod}".`, { mod, field });
-      return doc.Data[field];
-    }
-    logger.warn(`Field "${field}" not found in Global for module "${mod}".`, { mod, field });
-    return null;
-  } catch (err) {
-    logger.error(`Error in getGlobalField for module "${mod}" and field "${field}": ${err.message}`, { mod, field, error: err });
-    return null;
-  } finally {
-    await client.close();
   }
 }
 
@@ -246,8 +126,8 @@ async function getGlobalField(mod, field) {
  * @returns {Promise<Array<{id: string, mod: string}>>}
  */
 async function listGlobals() {
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     const docs = await collection
       .find({}, { projection: { Mod: 1, mod: 1, ID: 1, id: 1, Module: 1, module: 1 } })
       .sort({ Mod: 1, mod: 1, ID: 1 })
@@ -269,41 +149,42 @@ async function listGlobals() {
   } catch (err) {
     logger.error(`Error in listGlobals: ${err.message}`, { error: err });
     return [];
-  } finally {
-    await client.close();
   }
 }
 
 /**
- * Retrieves the full global document for a given module.
+ * Retrieves the full global document for a given module (Globals Editor, Mod Settings templates).
+ * Returns null only when there is genuinely no document. A DB error THROWS, like getGlobal: it
+ * used to read as "no document", so the Mod Settings template fell back to its defaults with
+ * Save enabled and the operator's next Save replaced the mod's real config with them.
  *
  * @param {string} mod
  * @returns {Promise<{id: string, mod: string, data: Object}|null>}
  */
 async function getGlobalDocument(mod) {
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     const doc = await collection.findOne({ Mod: mod });
     if (!doc) {
       logger.warn(`getGlobalDocument: Global for module "${mod}" not found.`, { mod });
       return null;
     }
     return {
-  id: normalizeId(doc._id),
+      id: normalizeId(doc._id),
       mod: doc.Mod,
       data: doc.Data ?? {}
     };
   } catch (err) {
     logger.error(`Error in getGlobalDocument for module "${mod}": ${err.message}`, { mod, error: err });
-    return null;
-  } finally {
-    await client.close();
+    throw err;
   }
 }
 
 /**
  * Replaces the Data payload for a specific module with the provided document.
- * Upserts the record if it does not exist.
+ * Upserts the record if it does not exist. This is the Save route and the desktop editor:
+ * one atomic write, so concurrent saves never interleave keys and a first save cannot lose
+ * to a concurrent one (the unique Globals.Mod index makes the upsert race-safe).
  *
  * @param {string} mod
  * @param {Object} data
@@ -317,8 +198,8 @@ async function saveGlobalDocument(mod, data) {
     throw new Error('Global data must be a JSON object or array.');
   }
 
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     const update = { $set: { Mod: mod, Data: data } };
     const result = await collection.updateOne({ Mod: mod }, update, { upsert: true });
     const success = (result.matchedCount === 1 || result.upsertedCount === 1);
@@ -331,8 +212,6 @@ async function saveGlobalDocument(mod, data) {
   } catch (err) {
     logger.error(`Error in saveGlobalDocument for module "${mod}": ${err.message}`, { mod, error: err });
     throw err;
-  } finally {
-    await client.close();
   }
 }
 
@@ -343,8 +222,8 @@ async function saveGlobalDocument(mod, data) {
  * @returns {Promise<boolean>} true when a document was removed.
  */
 async function deleteGlobal(mod) {
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     const result = await collection.deleteOne({ Mod: mod });
     if (result.deletedCount === 1) {
       logger.info(`Deleted Global document for module "${mod}".`, { mod });
@@ -355,18 +234,13 @@ async function deleteGlobal(mod) {
   } catch (err) {
     logger.error(`Error in deleteGlobal for module "${mod}": ${err.message}`, { mod, error: err });
     throw err;
-  } finally {
-    await client.close();
   }
 }
 
 module.exports = {
   getGlobal,
-  newGlobal,
   updateGlobal,
   transactionGlobal,
-  globalExist,
-  getGlobalField,
   listGlobals,
   getGlobalDocument,
   saveGlobalDocument,

@@ -1,8 +1,21 @@
 // models/players.js
 const { createHash } = require('crypto');
-const { buildUpdateDoc, processValue, createLogger } = require('../utils');
+const { buildUpdateDoc, processValue, createLogger, getByPath } = require('../utils');
 const { getDb } = require('./db');
 const logger = createLogger(global.logger, 'db.player');
+
+// The :mod URL segment becomes a top-level key of the Players document, so these names (the
+// document's own identity/auth/link fields, the Public container, Mongo's _id) must never be a
+// mod: Save/Delete with mod=GUID orphaned the whole player, mod=AUTH was overwritten by every token
+// renewal, mod=Discord broke the Discord link. A leading '.' segment match also blocks "Discord.id".
+const RESERVED_PLAYER_MOD = /^(GUID|AUTH|Discord|Public|LastUpdate|_id)(\.|$)|^\$/;
+
+// find() cannot project an array index ("Bank.arr.0" comes back as arr: []), so project up to the
+// first numeric segment and read the full path with getByPath.
+const projectPath = (field) => ({ [field.split(/\.\d+(?=\.|$)/)[0]]: 1 });
+function isReservedPlayerMod(mod) {
+    return RESERVED_PLAYER_MOD.test(String(mod));
+}
 
 /**
  * Returns the "Players" collection using the shared pooled connection.
@@ -150,6 +163,21 @@ async function updatePlayerModData(GUID, mod, modData) {
 }
 
 /**
+ * Stores mod data only where it is absent (a server Load's default); never overwrites, creates the player doc if needed.
+ */
+async function insertPlayerModDataIfAbsent(GUID, mod, modData) {
+    const collection = await getCollection();
+    const fill = () => collection.updateOne({ GUID, [mod]: { $exists: false } }, { $set: { [mod]: modData } });
+    if ((await fill()).matchedCount > 0) return;
+    try {
+        await collection.updateOne({ GUID }, { $setOnInsert: { [mod]: modData } }, { upsert: true });
+    } catch (err) {
+        if (err.code !== 11000) throw err;
+        await fill(); // a concurrent first save/load created the player doc between the two steps (Players.GUID is unique)
+    }
+}
+
+/**
  * Updates a specific field in a player's document.
  *
  * @param {string} GUID - The player's unique identifier.
@@ -198,10 +226,11 @@ async function runPlayerTransaction(data, mod, GUID) {
         const field = `${mod}.${data.Element}`;
         const update = { $inc: { [field]: data.Value } };
 
-        const result = await collection.updateOne(query, update, { upsert: false });
-        if (result.matchedCount >= 1 || result.upsertedCount >= 1) {
-            const doc = await collection.findOne(query, { projection: { [field]: 1 } });
-            let newValue = doc && doc[mod] ? doc[mod][data.Element] : undefined;
+        // Return the value THIS increment produced, not a later re-read (concurrent transactions all
+        // reported the same final value, so a mod using the result as a sequence handed out duplicates).
+        const doc = await collection.findOneAndUpdate(query, update, { returnDocument: 'after', projection: projectPath(field) });
+        if (doc) {
+            const newValue = getByPath(doc, field); // dotted Element ("Stats.Kills") comes back nested
             logger.info(`Transaction successful for mod: ${mod}, GUID: ${GUID}, element: ${field}, incrementBy: ${data.Value}, newValue: ${newValue}`, { mod, GUID, element: field });
             return { Status: "Success", ID: GUID, Mod: mod, Value: newValue, Element: data.Element };
         } else {
@@ -242,20 +271,18 @@ async function runValidatedPlayerTransaction(data, mod, GUID) {
         const result = await collection.findOneAndUpdate(
             filter,
             { $inc: { [field]: data.Value } },
-            { returnDocument: 'after', projection: { [field]: 1 } }
+            { returnDocument: 'after', projection: projectPath(field) }
         );
 
         if (result) {
-            const finalValue = result[mod] ? result[mod][data.Element] : undefined;
+            const finalValue = getByPath(result, field); // dotted Element comes back nested
             logger.info(`Validated transaction successful for mod: ${mod}, GUID: ${GUID}, element: ${field}, incrementBy: ${data.Value}, newValue: ${finalValue}`, { mod, GUID, element: field });
             return { Status: "Success", Error: "", ID: GUID, Mod: mod, Value: finalValue, Element: data.Element };
         }
 
         // The atomic update didn't match — determine why.
-        const doc = await collection.findOne(query, { projection: { [field]: 1 } });
-        const oldValue = (doc && doc[mod] && typeof doc[mod][data.Element] !== "undefined")
-            ? doc[mod][data.Element]
-            : undefined;
+        const doc = await collection.findOne(query, { projection: projectPath(field) });
+        const oldValue = getByPath(doc, field);
 
         if (typeof oldValue === "undefined") {
             logger.warn(`Validated transaction failed: Invalid ID or element for mod: ${mod}, GUID: ${GUID}, element: ${data.Element}`, { mod, GUID, element: data.Element });
@@ -351,8 +378,10 @@ async function deletePlayerModData(GUID, mod) {
 
 module.exports = {
     getClientAndCollection,
+    isReservedPlayerMod,
     getPlayer,
     getPlayerModData,
+    insertPlayerModDataIfAbsent,
     playerExists,
     updatePlayerModData,
     newPlayer,

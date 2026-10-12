@@ -1,17 +1,26 @@
 const express = require('express');
 const router = express.Router();
-const { NormalizeToGUID, createLogger, tryConvertToObject } = require('../utils');
+const { NormalizeToGUID, createLogger, parseWire, buildUpdateDoc } = require('../utils');
 const logger = createLogger(global.logger, 'c.player');
 
 const { requireServerAuth, requirePlayerOrServerAuth } = require('../auth/utils')
 
 // Import your player model functions
-const { getPlayerModData, playerExists, newPlayer, updatePlayerModData, updatePlayerField, runPlayerTransaction, runValidatedPlayerTransaction, deletePlayerModData } = require('../models/player');
+const { getPlayerModData, insertPlayerModDataIfAbsent, playerExists, newPlayer, updatePlayerModData, updatePlayerField, runPlayerTransaction, runValidatedPlayerTransaction, deletePlayerModData, isReservedPlayerMod } = require('../models/player');
 
 // ----- Endpoint Handlers -----
 const queryHandler = require("./query");
 
 router.use('/Query', queryHandler);
+
+// A mod named after one of the Players document's own fields (GUID, AUTH, Discord, Public, ...)
+// silently corrupts the player's identity data or has its own data overwritten - 400 is a malformed
+// request. Covers every :mod route below; the Query router guards its own Players writes.
+router.param('mod', (req, res, next, mod) => {
+    if (!isReservedPlayerMod(mod)) return next();
+    logger.warn(`Rejected reserved mod name`, { mod, url: req.originalUrl });
+    return res.status(400).json({ Status: "Error", Error: "Reserved mod name" });
+});
 
 /**
  * Non-public load.
@@ -30,10 +39,15 @@ async function runGet(req, res) {
     const mod = req.params.mod;
     logger.info(`Player load request`, { GUID, mod });
     try {
-        const data = await getPlayerModData(GUID, mod);
-        if (!data) {
-            logger.debug(`Player or mod data not found`, { GUID, mod });
-            return res.status(404).json({ error: 'Player or mod data not found' });
+        const data = await getPlayerModData(GUID, mod, undefined, true); // DB errors -> 500, never a 'missing' default
+        if (data == null) {
+            // Mirror the object route: a missing document is the normal first load, not an error. "{}" maps to
+            // UF_EMPTY on the mod; a non-empty default body (Load's jsonString) comes back as UF_SUCCESS with it,
+            // so a server Load also stores it (like loadObject) - callers that got UF_SUCCESS never Save it.
+            const hasDefault = req.body && Object.keys(req.body).length > 0;
+            if (req.isServer && hasDefault) await insertPlayerModDataIfAbsent(GUID, mod, req.body);
+            logger.debug(`Player or mod data not found - returning the caller's default`, { GUID, mod });
+            return res.status(200).json(hasDefault ? req.body : {});
         }
         logger.debug(`Player data loaded successfully`, { GUID, mod });
         return res.status(200).json(data);
@@ -59,7 +73,7 @@ async function runSave(req, res) {
         const result = await updatePlayerModData(GUID, mod, modData);
 
         logger.info(`Player data saved successfully`, { GUID, mod });
-        return res.json(result);
+        return res.json(modData); // echo the saved document like the object route; the raw Mongo UpdateResult parsed into a blank T on the mod
     } catch (err) {
         logger.error(`Error saving player data for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
         return res.status(500).json({ error: err.message });
@@ -77,17 +91,24 @@ async function runUpdate(req, res) {
 
     try {
         logger.debug('Request body for update', { Element, Operation, Value });
-        if (!Element || !Operation || Value === undefined) {
+        if (!Element || !Operation || Value === undefined) { // caller bug: Status "Error" like the Globals/Object routes, not a 4xx that renews the token
             logger.warn(`Invalid update payload for GUID ${GUID} and mod ${mod}`, { GUID, mod, body: req.body });
-            return res.status(400).json({ error: 'Invalid update payload. Must include Element, Operation, and Value.' });
+            return res.status(200).json({ Status: "Error", Error: 'Invalid update payload. Must include Element, Operation, and Value.', Element: Element || "", Mod: mod, ID: GUID });
         }
         
+        const value = parseWire(Value); // JSON literal in a string (see UFDBEndpoint.Update docs)
+        try {
+            buildUpdateDoc(mod, Element, Operation, value); // unknown operation / blank element is a caller bug: Status "Error", not a 500
+        } catch (err) {
+            logger.warn(`Invalid update for GUID ${GUID} and mod ${mod}: ${err.message}`, { GUID, mod, Element, Operation });
+            return res.json({ Status: "Error", Error: err.message, Element, Mod: mod, ID: GUID });
+        }
         logger.debug(`Updating player field ${Element} with operation ${Operation} for GUID ${GUID} and mod ${mod}`, { GUID, mod, Element, Operation });
-        const result = await updatePlayerField(GUID, mod, Element, Operation, tryConvertToObject(Value));
+        const result = await updatePlayerField(GUID, mod, Element, Operation, value);
         logger.debug('updatePlayerField returned', { result });
         
         logger.info(`Player field ${Element} updated successfully for GUID ${GUID} and mod ${mod}`, { GUID, mod, Element });
-        return res.json(result);
+        return res.json({ Status: (result && result.matchedCount) ? "Success" : "NotFound", Element, Mod: mod, ID: GUID }); // Status envelope like the object route
     } catch (err) {
         logger.error(`Error updating player field ${Element} for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
         return res.status(500).json({ error: err.message });
@@ -106,11 +127,11 @@ async function runGetPublic(req, res) {
     try {
         const publicMod = `Public.${mod}`;
         logger.debug(`Using public mod key: ${publicMod}`, { GUID, mod });
-        const data = await getPlayerModData(GUID, mod, publicMod);
+        const data = await getPlayerModData(GUID, mod, publicMod, true); // DB errors -> 500, never a 'missing' default
         logger.debug('getPlayerModData for public load returned', { data });
-        if (!data) {
-            logger.info(`Public player data not found for GUID ${GUID} and mod ${mod}`, { GUID, mod });
-            return res.status(404).json({ error: 'Player or public mod data not found' });
+        if (data == null) {
+            logger.info(`Public player data not found for GUID ${GUID} and mod ${mod} - returning the caller's default`, { GUID, mod });
+            return res.status(200).json(req.body && Object.keys(req.body).length ? req.body : {}); // "{}" -> UF_EMPTY, like the object route
         }
         
         logger.info(`Public player data loaded successfully for GUID ${GUID} and mod ${mod}`, { GUID, mod });
@@ -141,7 +162,7 @@ async function runSavePublic(req, res) {
 
         logger.info(`Public player data saved successfully for GUID ${GUID} and mod ${mod}`, { GUID, mod });
         logger.debug('runSavePublic result', { result });
-        return res.json(result);
+        return res.json(modData); // see runSave
     } catch (err) {
         logger.error(`Error saving public player data for GUID ${GUID} and mod ${mod}: ${err.message}`, { error: err });
         return res.status(500).json({ error: err.message });
@@ -159,9 +180,9 @@ async function runTransaction(req, res) {
     try {
         const transactionData = req.body;
         logger.debug('Transaction payload received', { transactionData });
-        if (!transactionData.Element || transactionData.Value === undefined) {
+        if (typeof transactionData.Element !== "string" || transactionData.Element === "" || transactionData.Value === undefined) {
             logger.warn(`Invalid transaction payload for GUID ${GUID} and mod ${mod}`, { GUID, mod, body: req.body });
-            return res.status(400).json({ Status: "Error", ID: GUID, Mod: mod, Error: 'Invalid transaction payload. Must include Element and Value.' });
+            return res.status(200).json({ Status: "Error", ID: GUID, Mod: mod, Value: 0, Element: "", Error: 'Invalid transaction payload. Must include Element and Value.' }); // 200 + Status like the Globals/Object routes
         }
         
         logger.debug(`Processing transaction on Element ${transactionData.Element} with value ${transactionData.Value}`, { GUID, mod });
@@ -187,12 +208,12 @@ async function runValidatedTx(req, res) {
     try {
         const transactionData = req.body;
         logger.debug('Validated transaction payload received', { transactionData });
-        if (!transactionData.Element || transactionData.Value === undefined ||
+        if (typeof transactionData.Element !== "string" || transactionData.Element === "" || transactionData.Value === undefined ||
             transactionData.Min === undefined || transactionData.Max === undefined) {
             logger.warn(`Invalid validated transaction payload for GUID ${GUID} and mod ${mod}`, { GUID, mod, body: req.body });
-            return res.status(400).json({ Status: "Error", ID: GUID, Mod: mod,
-                Error: 'Invalid transaction payload. Must include Element, Value, Min, and Max.' 
-            });
+            return res.status(200).json({ Status: "Error", ID: GUID, Mod: mod, Value: 0, Element: "",
+                Error: 'Invalid transaction payload. Must include Element, Value, Min, and Max.'
+            }); // 200 + Status like the Globals/Object routes
         }
         
         logger.debug(`Processing validated transaction on Element ${transactionData.Element} with value ${transactionData.Value} (Min: ${transactionData.Min}, Max: ${transactionData.Max})`, { GUID, mod });
@@ -236,10 +257,7 @@ async function runDelete(req, res) {
         
         if (!result.success || !result.deleted) {
             logger.warn(`Player mod data not found or not deleted`, { GUID, mod, result });
-            return res.status(404).json({ 
-                error: 'Player or mod data not found',
-                deleted: false
-            });
+            return res.status(200).json({ Status: "NotFound", Error: 'Player or mod data not found', deleted: false }); // 200 + Status so the mod maps it to UF_NOTFOUND
         }
         
         logger.info(`Player mod data deleted successfully`, { 
