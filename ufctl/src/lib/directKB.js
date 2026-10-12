@@ -1,17 +1,20 @@
 /**
  * DirectKB – standalone MongoDB operations for KB management.
  *
- * This is a self-contained reimplementation of the subset of
- * UFServerServiceV2/models/kb.js that ufctl needs.  It avoids
- * require()'ing the service code directly so the CLI has zero
- * coupling to Express, Electron, global.logger, etc.
+ * A self-contained reimplementation of the subset of UFServerServiceV2/models/kb.js and
+ * controllers/kb.js that ufctl needs. Chunking (8000/500), embedding batches (32 per
+ * request, retried per batch), the `embeddingModel` stamp, OpenAIApi.BaseURL /
+ * EmbeddingModel handling and the KB indexes match the service, so a document added
+ * here is indistinguishable from one the service added.
  *
- * Embedding generation uses OpenAI text-embedding-3-large  (same as
- * the service controller) so documents added via the CLI are fully
- * indexed and searchable immediately.
+ * ponytail: this duplicates the service's constants and document shape. Both tools ship
+ * as pkg binaries (Build/Service/install.sh), so there is no service source tree for
+ * ufctl to require() at runtime; if that changes, replace this file with
+ * require('<service>/models/kb') and delete the copy.
  *
  * Usage:
- *   const kb = require('./directKB')('mongodb://localhost:27017', 'DayZ', 'sk-...');
+ *   const kb = require('./directKB')('mongodb://localhost:27017', 'DayZ',
+ *                                   { apiKey: 'sk-...', baseURL: '', embeddingModel: '' });
  *   const result = await kb.addDocument('myKb', 'readme.md', content);
  */
 
@@ -19,75 +22,112 @@
 
 const { MongoClient, ObjectId } = require('mongodb');
 
-const MAX_CHUNK_SIZE       = 22000;
-const OVERLAP_SIZE         = 1200;
-const EMBEDDING_DIMENSIONS = 3072;
-const EMBEDDING_MODEL      = 'text-embedding-3-large';
+// models/kb.js: OpenAI embeds at most 8,192 tokens per input; 8,000 characters stays
+// under that for any script (CJK and dense JSON/XML run near one token per character).
+const MAX_CHUNK_SIZE          = 8000;
+const OVERLAP_SIZE            = 500;
+const EMBEDDING_DIMENSIONS    = 3072; // text-embedding-3-large
+const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-large';
+// controllers/kb.js: OpenAI caps a request at 2,048 inputs / 300,000 tokens; 32 chunks of
+// MAX_CHUNK_SIZE stay under that even at one token per character.
+const EMBEDDING_BATCH_SIZE    = 32;
 
-module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
+/**
+ * Split text into chunks with overlap (models/kb.js splitTextIntoChunks). Never returns
+ * an empty chunk: embeddings are assigned to chunks by position.
+ */
+function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE, overlap = OVERLAP_SIZE) {
+    if (text.length <= maxSize) return [text];
+    const chunks = [];
+    let start = 0;
+    while (start < text.length) {
+        let end = Math.min(start + maxSize, text.length);
+        if (end < text.length) {
+            let bp = text.lastIndexOf('\n\n', end);
+            if (bp > start + maxSize / 2) { end = bp + 2; }
+            else {
+                bp = text.lastIndexOf('. ', end);
+                if (bp > start + maxSize / 2) { end = bp + 2; }
+                else {
+                    bp = text.lastIndexOf(' ', end);
+                    if (bp > start + maxSize / 2) { end = bp + 1; }
+                }
+            }
+        }
+        const chunk = text.substring(start, end).trim();
+        if (chunk.length > 0) chunks.push(chunk);
+        start = end - overlap;
+        if (start < 0) start = 0;
+        if (start >= text.length || end >= text.length) break;
+    }
+    return chunks.length > 0 ? chunks : [text];
+}
+
+module.exports = function createDirectKB(dbUri, dbName, openaiCfg) {
+    const { apiKey = '', baseURL = '', embeddingModel = '' } = openaiCfg || {};
+    const EMBEDDING_MODEL = embeddingModel || DEFAULT_EMBEDDING_MODEL;
 
     // ── OpenAI embeddings ────────────────────────────
 
     let _openai = null;
     function getOpenAI() {
-        if (!openaiApiKey) return null;
+        // Same rule as the service: a client when EITHER a key or a BaseURL is configured.
+        // Keyless compat providers (Ollama, vLLM) get the placeholder key they ignore.
+        if (!apiKey && !baseURL) return null;
         if (!_openai) {
             const OpenAI = require('openai');
-            _openai = new OpenAI({ apiKey: openaiApiKey });
+            _openai = new OpenAI({
+                apiKey: apiKey || 'not-needed',
+                ...(baseURL ? { baseURL } : {}),
+                timeout: 60000,
+                maxRetries: 1, // retries are per batch below
+            });
         }
         return _openai;
     }
 
     /**
-     * Generate embeddings for an array of text chunks.
-     * Retries up to 3 times on transient errors.
-     * Returns null if OpenAI is not configured.
-     *
-     * IMPORTANT: Returns an array the same length as `texts`.
-     * Empty/whitespace-only entries get a null embedding to keep
-     * the indices aligned with the chunk array.
+     * Embed `texts` (none may be empty: splitTextIntoChunks never yields one) in batches
+     * of EMBEDDING_BATCH_SIZE, retrying each batch up to maxRetries on transient errors.
+     * Returns one vector per input, or null when no embedding provider is configured.
      */
     async function generateEmbeddings(texts, maxRetries = 3) {
         const ai = getOpenAI();
         if (!ai) return null;
 
-        // Build a mapping so we can reassemble results in the original order
-        const indexMap = [];  // positions in `texts` that have real content
-        const valid = [];
-        for (let i = 0; i < texts.length; i++) {
-            if (texts[i] && texts[i].trim().length > 0) {
-                indexMap.push(i);
-                valid.push(texts[i]);
-            }
-        }
-        if (valid.length === 0) return null;
+        const embedBatch = (input) => ai.embeddings.create({
+            model: EMBEDDING_MODEL,
+            input,
+            // 'dimensions' is only valid for OpenAI's text-embedding-3 models;
+            // custom/compat models return their native dimensions.
+            ...(EMBEDDING_MODEL === DEFAULT_EMBEDDING_MODEL ? { dimensions: EMBEDDING_DIMENSIONS } : {}),
+        });
 
-        let lastError;
-        for (let attempt = 1; attempt <= maxRetries; attempt++) {
-            try {
-                const response = await ai.embeddings.create({
-                    model: EMBEDDING_MODEL,
-                    input: valid,
-                    dimensions: EMBEDDING_DIMENSIONS,
-                });
-                // Rebuild full-length array with nulls for skipped entries
-                const result = new Array(texts.length).fill(null);
-                for (let j = 0; j < response.data.length; j++) {
-                    result[indexMap[j]] = response.data[j].embedding;
-                }
-                return result;
-            } catch (err) {
-                lastError = err;
-                const retryable = err.status === 429 || err.status >= 500
-                    || err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET';
-                if (retryable && attempt < maxRetries) {
-                    await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt - 1)));
-                } else {
-                    throw err;
+        const embedBatchWithRetry = async (input) => {
+            let lastError;
+            for (let attempt = 1; attempt <= maxRetries; attempt++) {
+                try {
+                    const response = await embedBatch(input);
+                    return response.data.map(d => d.embedding);
+                } catch (err) {
+                    lastError = err;
+                    const retryable = err.status === 429 || err.status >= 500
+                        || err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET';
+                    if (!retryable || attempt === maxRetries) throw err;
+                    await new Promise(r => setTimeout(r, Math.min(1000 * Math.pow(2, attempt - 1), 10000)));
                 }
             }
+            throw lastError;
+        };
+
+        const embeddings = [];
+        for (let start = 0; start < texts.length; start += EMBEDDING_BATCH_SIZE) {
+            embeddings.push(...await embedBatchWithRetry(texts.slice(start, start + EMBEDDING_BATCH_SIZE)));
         }
-        throw lastError;
+        if (embeddings.length !== texts.length) {
+            throw new Error(`Embedding provider returned ${embeddings.length} vectors for ${texts.length} inputs`);
+        }
+        return embeddings;
     }
 
     // ── helpers ──────────────────────────────────────
@@ -139,33 +179,7 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
         }
     }
 
-    function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE, overlap = OVERLAP_SIZE) {
-        if (text.length <= maxSize) return [text];
-        const chunks = [];
-        let start = 0;
-        while (start < text.length) {
-            let end = Math.min(start + maxSize, text.length);
-            if (end < text.length) {
-                let bp = text.lastIndexOf('\n\n', end);
-                if (bp > start + maxSize / 2) { end = bp + 2; }
-                else {
-                    bp = text.lastIndexOf('. ', end);
-                    if (bp > start + maxSize / 2) { end = bp + 2; }
-                    else {
-                        bp = text.lastIndexOf(' ', end);
-                        if (bp > start + maxSize / 2) { end = bp + 1; }
-                    }
-                }
-            }
-            chunks.push(text.substring(start, end).trim());
-            start = end - overlap;
-            if (start < 0) start = 0;
-            if (start >= text.length || end >= text.length) break;
-        }
-        return chunks;
-    }
-
-    // ── Indexes (same as service) ────────────────────
+    // ── Indexes (same as models/kb.js createKBVectorIndex) ──
 
     /**
      * Ensure indexes on a KB collection.
@@ -180,12 +194,13 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
             col = r.collection;
         }
         try {
+            // The service deliberately drops the old { embedding: 1 } "existence" index: a
+            // 3072-key multikey index as large as the data that made every vectorSearch ~7x
+            // and every embedding write ~4.6x slower. Mirror the drop so the two tools stop
+            // flip-flopping it. 26 = NamespaceNotFound (new KB), 27 = IndexNotFound.
             try {
-                await col.createIndex(
-                    { embedding: 1 },
-                    { name: 'embedding_exists_idx', partialFilterExpression: { embedding: { $exists: true } } }
-                );
-            } catch (err) { if (err.code !== 85) { /* ignore index-already-exists */ } }
+                await col.dropIndex('embedding_exists_idx');
+            } catch (err) { if (err.code !== 26 && err.code !== 27) { /* ignore */ } }
 
             try {
                 await col.createIndex({ documentId: 1 }, { name: 'documentId_idx' });
@@ -235,7 +250,10 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
                 name,
                 description,
                 shorterAnswers: false,
-                extractModel: 'gpt-4o-mini',
+                // '' = decided by the service at search time (gpt-5-mini on OpenAI, the
+                // configured DefaultModel on a compatible provider). A hard-coded model
+                // name broke Shorter Answers on compat providers. `kb update --extract-model` sets one.
+                extractModel: '',
                 documentCount: 0,
                 createdAt: new Date(),
                 updatedAt: new Date(),
@@ -305,16 +323,19 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
         try {
             const collection = db.collection(`KB_${kbId}`);
             const documentId = new ObjectId().toString();
-            const chunks = content.length > MAX_CHUNK_SIZE
-                ? splitTextIntoChunks(content)
-                : [content];
+            const chunks = splitTextIntoChunks(content);
 
-            // Generate embeddings (returns null if no API key)
+            // On failure the chunks are stored unembedded (the service's boot check re-embeds
+            // them) and the reason is returned, so the operator sees the real 400/401/model
+            // error instead of "API key not configured".
             let embeddings = null;
-            try {
-                embeddings = await generateEmbeddings(chunks);
-            } catch { /* will be null — can be backfilled later */ }
+            let embeddingError = getOpenAI() ? null : 'no OpenAIApi.ApiKey or BaseURL configured';
+            if (!embeddingError) {
+                try { embeddings = await generateEmbeddings(chunks); }
+                catch (err) { embeddingError = err.message; }
+            }
 
+            const now = new Date();
             const docs = chunks.map((chunk, i) => ({
                 documentId,
                 chunkIndex: i,
@@ -325,8 +346,10 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
                 fileType,
                 charCount: chunk.length,
                 embedding: embeddings ? embeddings[i] : null,
-                createdAt: new Date(),
-                updatedAt: new Date(),
+                // models/kb.js stamps the model so vectorSearch only compares comparable vectors
+                ...(embeddings ? { embeddingModel: EMBEDDING_MODEL } : {}),
+                createdAt: now,
+                updatedAt: now,
             }));
 
             await collection.insertMany(docs);
@@ -341,6 +364,7 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
                 chunks: chunks.length,
                 charCount: content.length,
                 hasEmbedding: embeddings !== null,
+                ...(embeddingError ? { embeddingError } : {}),
             };
         } finally {
             await client.close();
@@ -406,3 +430,9 @@ module.exports = function createDirectKB(dbUri, dbName, openaiApiKey) {
         ensureKBIndexes,
     };
 };
+
+module.exports.splitTextIntoChunks   = splitTextIntoChunks;
+module.exports.MAX_CHUNK_SIZE        = MAX_CHUNK_SIZE;
+module.exports.OVERLAP_SIZE          = OVERLAP_SIZE;
+module.exports.EMBEDDING_BATCH_SIZE  = EMBEDDING_BATCH_SIZE;
+module.exports.DEFAULT_EMBEDDING_MODEL = DEFAULT_EMBEDDING_MODEL;

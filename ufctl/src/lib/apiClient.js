@@ -19,10 +19,12 @@ class ApiClient {
     /**
      * @param {string} baseUrl  - e.g. "https://myserver:443"
      * @param {string} authKey  - server auth token
+     * @param {object} [opts]   - { insecure: boolean } skip TLS certificate verification
      */
-    constructor(baseUrl, authKey) {
+    constructor(baseUrl, authKey, opts = {}) {
         this.baseUrl = baseUrl.replace(/\/+$/, '');
         this.authKey = authKey;
+        this.insecure = !!opts.insecure;
     }
 
     // ────────────────────────────────────────────────
@@ -56,7 +58,11 @@ class ApiClient {
                 port: full.port || (isHttps ? 443 : 80),
                 path: full.pathname + full.search,
                 headers,
-                rejectUnauthorized: false  // allow self-signed certs
+                // Certificates are verified by default: the auth-key header carries
+                // ServerAuth[0], which is also the JWT signing key, so an unverified TLS
+                // session hands full server access to anyone on the path. --insecure
+                // (UFCTL_INSECURE=1) opts out for a self-signed localhost service.
+                ...(isHttps && this.insecure ? { rejectUnauthorized: false } : {}),
             };
 
             const req = lib.request(opts, res => {

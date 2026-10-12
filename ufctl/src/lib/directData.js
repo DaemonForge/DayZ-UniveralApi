@@ -26,6 +26,16 @@ const SYSTEM_MODS = new Set([
     'Public', 'public',
 ]);
 
+// Player-document system fields, matched on the FIRST path segment (the service's
+// models/player.js isReservedPlayerMod). Catches `Discord` (the OAuth link: deleting it
+// unlinks every player), dotted bypasses like `Discord.id` / `Public.MyMod`, and `$`
+// operator names, none of which the exact-match set above sees.
+const RESERVED_PLAYER_MOD = /^(GUID|AUTH|Discord|Public|LastUpdate|_id)(\.|$)|^\$/;
+
+function isReservedMod(name) {
+    return typeof name !== 'string' || name === '' || SYSTEM_MODS.has(name) || RESERVED_PLAYER_MOD.test(name);
+}
+
 module.exports = function createDirectData(dbUri, dbName) {
 
     // ────────────────────────────────────────────────
@@ -53,7 +63,7 @@ module.exports = function createDirectData(dbUri, dbName) {
             const modMap = new Map();
 
             const addModData = (modName, collection, count) => {
-                if (SYSTEM_MODS.has(modName)) return;
+                if (isReservedMod(modName)) return;
                 if (!modMap.has(modName)) {
                     modMap.set(modName, {
                         modName,
@@ -81,7 +91,7 @@ module.exports = function createDirectData(dbUri, dbName) {
                 const players = await coll.find({}, { projection: {} }).toArray();
                 for (const player of players) {
                     for (const key of Object.keys(player)) {
-                        if (key === '_id' || key === 'GUID' || key === 'LastUpdate' || key === 'Public') continue;
+                        if (isReservedMod(key)) continue;
                         if (!modMap.has(key)) addModData(key, 'Players (subdocuments)', 0);
                         const entry = modMap.get(key);
                         if (entry) {
@@ -170,8 +180,8 @@ module.exports = function createDirectData(dbUri, dbName) {
      * @returns {Promise<Object>} { modName, collections: { name: deletedCount }, totalDeleted, errors }
      */
     async function deleteModData(modName) {
-        if (SYSTEM_MODS.has(modName)) {
-            throw new Error('Cannot delete system/backend data. AUTH, System, the Public data container, and player identity fields (GUID/LastUpdate) are protected.');
+        if (isReservedMod(modName)) {
+            throw new Error('Cannot delete system/backend data. AUTH, System, the Discord link, the Public data container, and player identity fields (GUID/LastUpdate/_id) are protected, including dotted paths under them.');
         }
 
         const { client, db } = await connect();

@@ -15,6 +15,7 @@
 'use strict';
 
 const { Command } = require('commander');
+const { randomInt } = require('crypto');
 const { resolveBackend } = require('./lib/backend');
 const { loadServiceConfig, findServiceConfig, saveServiceConfig } = require('./lib/config');
 const { ok, info, warn, die, c, table } = require('./lib/output');
@@ -35,6 +36,8 @@ program
     .option('--mode <mode>', 'force backend: direct (MongoDB, default) or api (REST)')
     .option('--db-uri <uri>', 'override MongoDB URI')
     .option('--db-name <name>', 'override database name')
+    .option('--url <url>', 'API mode: service base URL (default: https://localhost:<Port> from config.json)')
+    .option('--insecure', 'API mode: skip TLS certificate verification (self-signed localhost only; sends the server key to whoever answers)')
     .option('--json', 'output raw JSON (for scripting)');
 
 // ── config subcommand ───────────────────────────────
@@ -134,11 +137,12 @@ authCmd
             if (!Array.isArray(cfg.ServerAuth)) cfg.ServerAuth = [];
             if (!Array.isArray(cfg.ServerAuthLabels)) cfg.ServerAuthLabels = [];
 
-            // Generate a 48-char random token (same as the service)
+            // Generate a 48-char random token (same loop as the service's utils.makeAuthToken).
+            // CSPRNG: this is the ServerAuth secret AND, at index 0, the JWT HMAC signing key.
             const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.!~';
             let token = '';
             for (let i = 0; i < 48; i++) {
-                token += chars.charAt(Math.floor(Math.random() * chars.length));
+                token += chars.charAt(randomInt(chars.length));
             }
 
             cfg.ServerAuth.push(token);
@@ -179,14 +183,16 @@ authCmd
             if (!Array.isArray(cfg.ServerAuthLabels)) cfg.ServerAuthLabels = [];
 
             let idx = -1;
-            // Try numeric index first
-            const asNum = parseInt(target, 10);
-            if (!isNaN(asNum) && asNum >= 0 && asNum < cfg.ServerAuth.length) {
-                idx = asNum;
+            if (/^\d+$/.test(target)) {
+                // Only an all-digit argument is an index: parseInt('0abc') is 0, which removed
+                // token #0 (the DayZ main server's key and the JWT signing secret) for a label.
+                idx = Number(target);
+                if (idx >= cfg.ServerAuth.length) die(`No auth token #${idx} (${cfg.ServerAuth.length} configured).`);
             } else {
-                // Search by label (case-insensitive)
-                const lower = target.toLowerCase();
-                idx = cfg.ServerAuthLabels.findIndex(l => l && l.toLowerCase() === lower);
+                // Exact label match
+                const matches = cfg.ServerAuthLabels.reduce((acc, l, i) => (l === target ? acc.concat(i) : acc), []);
+                if (matches.length > 1) die(`Label "${target}" is used by tokens #${matches.join(', #')}; remove by index.`);
+                if (matches.length === 1) idx = matches[0];
             }
 
             if (idx < 0) {

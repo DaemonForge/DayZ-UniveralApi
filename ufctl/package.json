@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "test": "node test-ufctl.js",
     "build": "node build.js"
   },
   "pkg": {

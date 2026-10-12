@@ -31,8 +31,8 @@ const { resolveConnection } = require('./config');
 //   globals.list()                         → [{ id, mod }]
 //   globals.get(mod)                       → { id, mod, data } | null
 //   globals.set(mod, data)                 → boolean
-//   globals.setParam(mod, element, value)  → any | null
-//   globals.transaction(mod, element, amt) → number | null
+//   globals.setParam(mod, element, value)  → new value (may be null) | undefined (no document)
+//   globals.transaction(mod, element, amt) → number | undefined (no document)
 //   globals.delete(mod)                    → boolean
 //
 //   index.getCollections()                 → [string]
@@ -53,10 +53,10 @@ const { resolveConnection } = require('./config');
 // ─────────────────────────────────────────────────────
 
 class DirectBackend {
-    constructor(dbUri, dbName, openaiApiKey) {
+    constructor(dbUri, dbName, openai) {
         this.dbUri = dbUri;
         this.dbName = dbName;
-        this.openaiApiKey = openaiApiKey || '';
+        this.openai = openai || {}; // { apiKey, baseURL, embeddingModel } from config.OpenAIApi
         this._kb = null;
         this._globals = null;
         this._index = null;
@@ -66,7 +66,7 @@ class DirectBackend {
     /** Lazy-load the KB model so it only connects on first use */
     _getKB() {
         if (!this._kb) {
-            this._kb = require('./directKB')(this.dbUri, this.dbName, this.openaiApiKey);
+            this._kb = require('./directKB')(this.dbUri, this.dbName, this.openai);
         }
         return this._kb;
     }
@@ -152,9 +152,9 @@ class DirectBackend {
 // ─────────────────────────────────────────────────────
 
 class ApiBackend {
-    constructor(url, authKey) {
+    constructor(url, authKey, insecure = false) {
         const { ApiClient } = require('./apiClient');
-        this.client = new ApiClient(url, authKey);
+        this.client = new ApiClient(url, authKey, { insecure });
     }
 
     /** Unwrap the service envelope: { Status, data?, Error? } */
@@ -212,21 +212,31 @@ class ApiBackend {
                 );
             },
             get:         async (mod) => {
-                const res = await cl.globalsLoad(mod);
-                if (res.status === 203) return null;      // document not found
-                return { mod, data: u(res) };
+                // Load answers HTTP 200 and echoes the request body ({}) when the module has
+                // no document; it never answers 203. ponytail: an existing-but-empty global is
+                // indistinguishable from "missing" over the wire and is reported as not found.
+                const data = u(await cl.globalsLoad(mod));
+                if (!data || (typeof data === 'object' && Object.keys(data).length === 0)) return null;
+                return { mod, data };
             },
             set:         async (mod, data) => {
                 u(await cl.globalsSave(mod, data));
                 return true;
             },
             setParam:    async (mod, element, value) => {
-                const body = u(await cl.globalsUpdate(mod, element, value, 'set'));
-                return body?.Status === 'Success' ? value : null;
+                // Wire contract: Value is a JSON literal inside a string; the service runs
+                // parseWire on it, so JSON.stringify keeps "5" a string and 5 a number
+                // exactly like direct mode.
+                const body = u(await cl.globalsUpdate(mod, element, JSON.stringify(value), 'set'));
+                if (body?.Status === 'Success')  return value;
+                if (body?.Status === 'NotFound') return undefined;
+                throw new Error(`Update failed: ${body?.Error || body?.Status || JSON.stringify(body)}`);
             },
             transaction: async (mod, element, amount) => {
                 const body = u(await cl.globalsTransaction(mod, element, amount));
-                return body?.Value ?? null;
+                if (body?.Status === 'Success')  return body.Value;
+                if (body?.Status === 'NotFound') return undefined;
+                throw new Error(`Transaction failed: ${body?.Error || body?.Status || JSON.stringify(body)}`);
             },
             delete:      async () => {
                 throw new Error(
@@ -267,14 +277,24 @@ class ApiBackend {
 function resolveBackend(opts) {
     const conn = resolveConnection(opts);
     const mode = (conn.mode || '').toLowerCase();
+    const noConfig = 'No service config.json found (--config, UF_CONFIG_PATH or UF_SAVE_PATH)';
 
     if (mode === 'api') {
-        if (!conn.authKey) throw new Error('API mode requires an auth key (ServerAuth in config.json).');
-        return new ApiBackend(conn.url, conn.authKey);
+        if (!conn.url) throw new Error(`${noConfig} and no --url / UFCTL_URL given.`);
+        if (!conn.authKey) throw new Error('API mode requires an auth key (ServerAuth in config.json or UFCTL_AUTH_KEY).');
+        if (conn.insecure) {
+            require('./output').warn(
+                `TLS certificate verification is OFF (--insecure): the server key (also the JWT signing key) ` +
+                `goes to whatever answers at ${conn.url}. Use only for a self-signed localhost service.`
+            );
+        }
+        return new ApiBackend(conn.url, conn.authKey, conn.insecure);
     }
 
-    // Default: direct mode using service config values
-    return new DirectBackend(conn.dbUri, conn.dbName, conn.openaiApiKey);
+    // Default: direct mode using service config values. No config = no database to
+    // default to (the old localhost fallback wrote to the wrong DB and printed success).
+    if (!conn.dbUri) throw new Error(`${noConfig} and no --db-uri / UFCTL_DB_URI given.`);
+    return new DirectBackend(conn.dbUri, conn.dbName, conn.openai);
 }
 
 module.exports = { resolveBackend, DirectBackend, ApiBackend };

@@ -4,6 +4,10 @@
  * Mirrors the service model (models/global.js) but is self-contained
  * so ufctl never requires service code at runtime.
  *
+ * Return convention for setParam / transactionGlobal (same as the service):
+ *   the new value   – the write happened (null is a legitimate stored value)
+ *   undefined       – the module has no Globals document (nothing was written)
+ *
  * Factory usage:
  *   const globals = require('./directGlobals')(dbUri, dbName);
  *   const list = await globals.listGlobals();
@@ -12,6 +16,11 @@
 'use strict';
 
 const { MongoClient } = require('mongodb');
+
+/** Walk a dotted path ("Stats.Kills") through an object; undefined when absent. */
+function getByPath(obj, dotted) {
+    return dotted.split('.').reduce((cur, key) => (cur == null ? undefined : cur[key]), obj);
+}
 
 module.exports = function createDirectGlobals(dbUri, dbName) {
 
@@ -96,33 +105,22 @@ module.exports = function createDirectGlobals(dbUri, dbName) {
     }
 
     /**
-     * Set a single parameter inside Data.
-     * Supports dotted paths (e.g. "Stats.Kills").
-     * Returns the new value of the field, or null on failure.
+     * Set a single parameter inside Data. Supports dotted paths (e.g. "Stats.Kills").
+     * Returns the stored value as read back (may be null), or undefined when the module
+     * has no Globals document. Type preservation against the existing field lives in
+     * commands/globals.js so it applies to the API backend too.
      */
     async function setParam(mod, element, value) {
         const { client, collection } = await connect();
         try {
             const field = 'Data.' + element;
-            const result = await collection.updateOne(
+            const doc = await collection.findOneAndUpdate(
                 { Mod: mod },
                 { $set: { [field]: value } },
-                { upsert: false },
+                { returnDocument: 'after', projection: { [field]: 1 } },
             );
-            if (result.matchedCount === 0) return null;
-            // Read back the updated value
-            const doc = await collection.findOne(
-                { Mod: mod },
-                { projection: { [field]: 1 } },
-            );
-            // Navigate the dotted path through doc.Data
-            const parts = element.split('.');
-            let current = doc?.Data;
-            for (const p of parts) {
-                if (current == null) return null;
-                current = current[p];
-            }
-            return current;
+            if (!doc) return undefined;
+            return getByPath(doc.Data, element);
         } finally {
             await client.close();
         }
@@ -130,28 +128,20 @@ module.exports = function createDirectGlobals(dbUri, dbName) {
 
     /**
      * Atomic increment on a numeric field inside Data.
-     * Returns the new value, or null on failure.
+     * Returns the new value, or undefined when the module has no Globals document.
+     * A non-numeric stored value makes MongoDB reject the $inc (the error propagates).
      */
     async function transactionGlobal(mod, element, amount) {
         const { client, collection } = await connect();
         try {
             const field = 'Data.' + element;
-            await collection.updateOne(
+            const doc = await collection.findOneAndUpdate(
                 { Mod: mod },
                 { $inc: { [field]: amount } },
-                { upsert: false },
+                { returnDocument: 'after', projection: { [field]: 1 } },
             );
-            const doc = await collection.findOne(
-                { Mod: mod },
-                { projection: { [field]: 1 } },
-            );
-            const parts = element.split('.');
-            let current = doc?.Data;
-            for (const p of parts) {
-                if (current == null) return null;
-                current = current[p];
-            }
-            return current;
+            if (!doc) return undefined;
+            return getByPath(doc.Data, element);
         } finally {
             await client.close();
         }
@@ -180,3 +170,5 @@ module.exports = function createDirectGlobals(dbUri, dbName) {
         deleteGlobal,
     };
 };
+
+module.exports.getByPath = getByPath;

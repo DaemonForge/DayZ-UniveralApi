@@ -66,7 +66,10 @@ function findUnusedIndexes(analyses) {
     const unused = [];
     for (const a of analyses) {
         for (const idx of a.indexes) {
-            if (idx.name === '_id_') continue;
+            // managed = _id_, unique, TTL and the indexes the service recreates on every
+            // boot (directIndex SERVICE_INDEXES). Never offered for dropping: ops reset to
+            // 0 on every mongod restart, and dropping a unique one lets duplicates in.
+            if (idx.managed) continue;
             if (idx.usageStats && idx.usageStats.ops === 0) {
                 unused.push({ collection: a.collection, ...idx });
             }
@@ -101,9 +104,9 @@ function printSummary(analyses) {
         for (const idx of a.indexes) {
             if (idx.name === '_id_') continue;
             const ops = idx.usageStats ? String(idx.usageStats.ops) : c.dim('n/a');
-            const unusedTag = (idx.usageStats && idx.usageStats.ops === 0)
-                ? c.yellow(' (unused)')
-                : '';
+            const unusedTag = idx.managed
+                ? c.dim(' (service)')
+                : (idx.usageStats && idx.usageStats.ops === 0) ? c.yellow(' (unused)') : '';
             console.log(`    ${c.dim('•')} ${idx.name}  ${c.dim(formatKey(idx.key))}  ops: ${ops}${unusedTag}`);
         }
         console.log('');
@@ -183,7 +186,7 @@ async function wizardCreate(rl, be, analyses) {
 
 async function wizardDrop(rl, be, unused) {
     console.log('');
-    info(`${unused.length} unused index${unused.length !== 1 ? 'es' : ''} detected (zero operations since tracking started):`);
+    info(`${unused.length} unused index${unused.length !== 1 ? 'es' : ''} detected (zero operations since the last mongod restart or index build; service-managed indexes are never listed):`);
     console.log('');
     unused.forEach((idx, i) => {
         console.log(`    ${c.bold(String(i + 1))}. ${idx.collection} → ${idx.name}  ${c.dim(formatKey(idx.key))}`);

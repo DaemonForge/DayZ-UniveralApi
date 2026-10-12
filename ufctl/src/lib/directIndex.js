@@ -13,6 +13,50 @@
 
 const { MongoClient } = require('mongodb');
 
+// Indexes the service creates on EVERY boot and relies on (utils.EnsureIndexes and
+// models/kb.js createKBVectorIndex). Dropping one is at best undone at the next restart;
+// for the unique ones it lets duplicate Players/Objects/Globals in meanwhile, after
+// which the service can only rebuild a NON-unique index. $indexStats ops reset to 0 on
+// every mongod restart, so "unused" is never evidence against these. Retention indexes
+// are created without TTL when retention is 0, hence the plain single-field entries.
+const SERVICE_INDEXES = {
+    Players:              [{ GUID: 1 }, { GUID: 1, AUTH: 1 }, { 'Discord.id': 1 }],
+    Objects:              [{ ObjectId: 1, Mod: 1 }],
+    Globals:              [{ Mod: 1 }],
+    Messages:             [{ Mod: 1, Queue: 1, createdAt: 1, _id: 1 }, { createdAt: 1 }],
+    PlayerMessagesStatus: [{ Mod: 1, Queue: 1, playerGuid: 1 }],
+    MessagesMeta:         [{ Mod: 1, Queue: 1 }],
+    Chats:                [{ Mod: 1 }, { ChatId: 1 }, { 'Messages.MessageId': 1 }, { lastUpdated: 1 }],
+    ChatSummaries:        [{ Mod: 1 }, { SummaryId: 1 }, { ChatId: 1 }, { createdAt: 1 }],
+    Threads:              [{ Mod: 1 }],
+    Logs:                 [{ LoggedDateTime: 1 }],
+};
+const KB_INDEX_NAMES = new Set(['documentId_idx', 'text_search_idx']);
+
+/** True for _id_, unique and TTL indexes and everything in SERVICE_INDEXES / KB_* service indexes. */
+function isServiceIndex(collectionName, idx) {
+    if (idx.name === '_id_' || idx.unique || typeof idx.expireAfterSeconds === 'number') return true;
+    if (collectionName.startsWith('KB_') && KB_INDEX_NAMES.has(idx.name)) return true;
+    const key = JSON.stringify(idx.key);
+    return (SERVICE_INDEXES[collectionName] || []).some(k => JSON.stringify(k) === key);
+}
+
+/** Common index row shape; `managed` marks indexes ufctl must not offer for dropping. */
+function mapIndex(collectionName, idx, usage) {
+    return {
+        name: idx.name,
+        key: idx.key,
+        unique: idx.unique || false,
+        sparse: idx.sparse || false,
+        expireAfterSeconds: idx.expireAfterSeconds,
+        fields: Object.keys(idx.key),
+        managed: isServiceIndex(collectionName, idx),
+        ...(usage === undefined ? {} : {
+            usageStats: usage ? { ops: usage.accesses.ops, since: usage.accesses.since } : null,
+        }),
+    };
+}
+
 module.exports = function createDirectIndex(dbUri, dbName) {
 
     // ────────────────────────────────────────────────
@@ -52,17 +96,8 @@ module.exports = function createDirectIndex(dbUri, dbName) {
     async function getIndexes(collectionName) {
         const { client, db } = await connect();
         try {
-            const collection = db.collection(collectionName);
-            const indexes = await collection.indexes();
-
-            return indexes.map(idx => ({
-                name: idx.name,
-                key: idx.key,
-                unique: idx.unique || false,
-                sparse: idx.sparse || false,
-                expireAfterSeconds: idx.expireAfterSeconds,
-                fields: Object.keys(idx.key),
-            }));
+            const indexes = await db.collection(collectionName).indexes();
+            return indexes.map(idx => mapIndex(collectionName, idx));
         } finally {
             await client.close();
         }
@@ -77,21 +112,10 @@ module.exports = function createDirectIndex(dbUri, dbName) {
         try {
             const collections = await db.listCollections().toArray();
             const result = {};
-
             for (const col of collections) {
-                const collection = db.collection(col.name);
-                const indexes = await collection.indexes();
-
-                result[col.name] = indexes.map(idx => ({
-                    name: idx.name,
-                    key: idx.key,
-                    unique: idx.unique || false,
-                    sparse: idx.sparse || false,
-                    expireAfterSeconds: idx.expireAfterSeconds,
-                    fields: Object.keys(idx.key),
-                }));
+                const indexes = await db.collection(col.name).indexes();
+                result[col.name] = indexes.map(idx => mapIndex(col.name, idx));
             }
-
             return result;
         } finally {
             await client.close();
@@ -143,21 +167,8 @@ module.exports = function createDirectIndex(dbUri, dbName) {
                 avgDocumentSize: collStats.avgObjSize || 0,
                 totalSize: collStats.size || 0,
                 indexCount: indexes.length,
-                indexes: indexes.map(idx => {
-                    const usage = stats.find(s => s.name === idx.name);
-                    return {
-                        name: idx.name,
-                        key: idx.key,
-                        unique: idx.unique || false,
-                        sparse: idx.sparse || false,
-                        expireAfterSeconds: idx.expireAfterSeconds,
-                        fields: Object.keys(idx.key),
-                        usageStats: usage ? {
-                            ops: usage.accesses.ops,
-                            since: usage.accesses.since,
-                        } : null,
-                    };
-                }),
+                indexes: indexes.map(idx =>
+                    mapIndex(collectionName, idx, stats.find(s => s.name === idx.name) || null)),
             };
         } finally {
             await client.close();
@@ -202,7 +213,9 @@ module.exports = function createDirectIndex(dbUri, dbName) {
     }
 
     /**
-     * Drops an index from a collection.
+     * Drops an index from a collection. Refuses _id_, unique, TTL and service-managed
+     * indexes (see SERVICE_INDEXES).
+     * ponytail: no --force; the wizard never offers these and mongosh exists for the rest.
      * @param {string} collectionName
      * @param {string} indexName
      * @returns {Promise<Object>} { success }
@@ -210,11 +223,17 @@ module.exports = function createDirectIndex(dbUri, dbName) {
     async function dropIndex(collectionName, indexName) {
         const { client, db } = await connect();
         try {
-            if (indexName === '_id_') {
-                throw new Error('Cannot drop _id index.');
-            }
-
             const collection = db.collection(collectionName);
+            const idx = (await collection.indexes()).find(i => i.name === indexName);
+            if (!idx) {
+                throw new Error(`Index "${indexName}" does not exist on ${collectionName}.`);
+            }
+            if (isServiceIndex(collectionName, idx)) {
+                throw new Error(
+                    `Refusing to drop ${collectionName}.${indexName}: it is _id_, unique, a TTL/retention index, ` +
+                    'or one the service recreates on every boot.'
+                );
+            }
             await collection.dropIndex(indexName);
             return { success: true };
         } finally {
@@ -232,3 +251,5 @@ module.exports = function createDirectIndex(dbUri, dbName) {
         dropIndex,
     };
 };
+
+module.exports.isServiceIndex = isServiceIndex;

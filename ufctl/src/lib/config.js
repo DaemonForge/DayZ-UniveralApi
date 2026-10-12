@@ -6,7 +6,7 @@
  * (with a symlink at /var/lib/ufserverservice/config.json).
  *
  * The CLI flags --config, --db-uri, --db-name can override
- * values at runtime but nothing is written back.
+ * values at runtime; only `config auth add/remove` writes back.
  */
 
 'use strict';
@@ -23,26 +23,34 @@ const SEARCH_PATHS = [
     '/var/lib/ufserverservice/config.json',
 ];
 
+/** Every location probed when no explicit path is given, in priority order. */
+function searchPaths() {
+    const paths = [];
+    // The service itself reads $UF_SAVE_PATH/config.json (bin.js, install.sh unit file),
+    // so a manual install that sets UF_SAVE_PATH must resolve to the same file.
+    if (process.env.UF_SAVE_PATH) paths.push(path.join(process.env.UF_SAVE_PATH, 'config.json'));
+    paths.push(...SEARCH_PATHS);
+    // Dev fallback: cwd (running on Windows during development)
+    paths.push(path.join(process.cwd(), 'config.json'));
+    return paths;
+}
+
 /**
  * Find the service config.json.
- * Priority: --config flag → env var → well-known Linux paths → cwd fallback
+ * Priority: --config flag → UF_CONFIG_PATH (documented) / UF_CONFIG (legacy) env
+ *           → $UF_SAVE_PATH/config.json → well-known Linux paths → cwd.
+ * An explicit path that does not exist throws; returns null when nothing was found.
  */
 function findServiceConfig(flagPath) {
-    // Explicit path from --config flag or env var
-    const explicit = flagPath || process.env.UF_CONFIG;
+    const explicit = flagPath || process.env.UF_CONFIG_PATH || process.env.UF_CONFIG;
     if (explicit) {
         if (fs.existsSync(explicit)) return explicit;
         throw new Error(`Config file not found: ${explicit}`);
     }
 
-    for (const p of SEARCH_PATHS) {
+    for (const p of searchPaths()) {
         try { if (fs.existsSync(p)) return p; } catch { /* skip */ }
     }
-
-    // Dev fallback: check cwd (for running on Windows during dev)
-    const cwdConfig = path.join(process.cwd(), 'config.json');
-    if (fs.existsSync(cwdConfig)) return cwdConfig;
-
     return null;
 }
 
@@ -56,8 +64,8 @@ function loadServiceConfig(flagPath) {
         throw new Error(
             'Service config.json not found.\n' +
             'Looked in:\n' +
-            SEARCH_PATHS.map(s => `  • ${s}`).join('\n') + '\n' +
-            'Use --config <path> to specify the location.'
+            searchPaths().map(s => `  • ${s}`).join('\n') + '\n' +
+            'Use --config <path>, or set UF_CONFIG_PATH or UF_SAVE_PATH like the service.'
         );
     }
     const raw = fs.readFileSync(p, 'utf-8');
@@ -80,38 +88,44 @@ function saveServiceConfig(cfg) {
 
 /**
  * Resolve the effective connection / config values.
- * CLI flags override config.json values.
+ * CLI flags and UFCTL_* env vars override config.json values.
+ *
+ * Without a config.json there is NO default database or URL: the old silent
+ * localhost:27017/DayZ fallback let `ufctl ... delete` succeed against the wrong (or an
+ * empty) database while the running service never saw the change. resolveBackend()
+ * turns the empty value into an error unless --db-uri / --url (UFCTL_DB_URI / UFCTL_URL)
+ * was given explicitly.
  */
 function resolveConnection(flags) {
-    const cfgPath = flags?.config || null;
-    let svcCfg;
-    try {
-        svcCfg = loadServiceConfig(cfgPath);
-    } catch (err) {
-        // If user explicitly passed --config, that's a hard error
-        if (cfgPath) throw err;
-        // Otherwise fall through to defaults (dev / no config scenario)
-        svcCfg = {};
-    }
+    const cfgPath = findServiceConfig(flags?.config || null); // a missing explicit path throws
+    const svcCfg  = cfgPath ? loadServiceConfig(cfgPath) : {}; // a malformed config.json throws too
+    const found   = !!cfgPath;
 
-    const dbUri  = flags?.dbUri  || process.env.UFCTL_DB_URI  || svcCfg.DBServer || 'mongodb://localhost:27017';
+    const dbUri  = flags?.dbUri  || process.env.UFCTL_DB_URI  || svcCfg.DBServer || (found ? 'mongodb://localhost:27017' : '');
     const dbName = flags?.dbName || process.env.UFCTL_DB_NAME || svcCfg.DB       || 'DayZ';
 
-    // API mode fallback
-    const port = svcCfg.Port || 443;
-    const url  = flags?.url  || process.env.UFCTL_URL || `https://localhost:${port}`;
+    // API mode
+    const url = flags?.url || process.env.UFCTL_URL || (found ? `https://localhost:${svcCfg.Port || 443}` : '');
     const authKey = flags?.authKey || process.env.UFCTL_AUTH_KEY
         || (svcCfg.ServerAuth && svcCfg.ServerAuth.length > 0 ? svcCfg.ServerAuth[0] : '');
+    const insecure = !!flags?.insecure || /^(1|true|yes)$/i.test(process.env.UFCTL_INSECURE || '');
 
-    // OpenAI key for embedding generation
-    const openaiApiKey = process.env.OPENAI_API_KEY || svcCfg.OpenAIApi?.ApiKey || '';
+    // Embedding provider: the same keys the service's aiClient.js reads
+    const ai = svcCfg.OpenAIApi || {};
+    const openai = {
+        apiKey:         process.env.OPENAI_API_KEY || ai.ApiKey || '',
+        baseURL:        ai.BaseURL || '',
+        embeddingModel: ai.EmbeddingModel || '',
+    };
 
     return {
+        configPath: cfgPath,
         dbUri,
         dbName,
         url,
         authKey,
-        openaiApiKey,
+        insecure,
+        openai,
         mode: flags?.mode || process.env.UFCTL_MODE || '',
         _svcCfg: svcCfg,
     };

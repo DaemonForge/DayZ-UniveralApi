@@ -280,9 +280,11 @@ async function cmdAdd(opts, cmd) {
                         console.log(JSON.stringify(data, null, 2));
                         return;
                     }
+                    // embeddingError carries the real reason (no key/BaseURL, 400 input too long,
+                    // 401, model not found); the API backend's text route does not report one.
                     const embNote = data.hasEmbedding
                         ? c.green('embeddings generated')
-                        : c.yellow('no embeddings (OpenAI API key not configured)');
+                        : c.yellow(`no embeddings (${data.embeddingError || 'embedding failed; the service retries at boot'})`);
                     ok(`Document added: ${c.bold(file.name)} → KB ${c.bold(kbId)} [${embNote}]`);
                 } else {
                     // Multi-file — progress line
@@ -307,6 +309,10 @@ async function cmdAdd(opts, cmd) {
             ok(`Added ${c.bold(succeeded)} document(s) to KB ${c.bold(kbId)}` +
                (embCount > 0 ? ` [${c.green(embCount + ' with embeddings')}]` : '') +
                (failed > 0 ? ` [${c.red(failed + ' failed')}]` : ''));
+            const noEmb = results.filter(r => !r.hasEmbedding);
+            if (noEmb.length > 0) {
+                warn(`${noEmb.length} document(s) stored without embeddings: ${noEmb[0].embeddingError || 'embedding failed; the service retries at boot'}`);
+            }
         }
     } finally {
         await be.close();
@@ -421,7 +427,7 @@ function registerKBCommands(program) {
         .option('--name <name>', 'new name')
         .option('--desc <description>', 'new description')
         .option('--shorter-answers <bool>', 'enable/disable shorter answers (true/false)', parseBool)
-        .option('--extract-model <model>', 'extraction model (e.g. gpt-4o-mini)')
+        .option('--extract-model <model>', 'extraction model for Shorter Answers (empty = service default; set one only for OpenAI)')
         .action(cmdUpdate);
 
     kb.command('add')
