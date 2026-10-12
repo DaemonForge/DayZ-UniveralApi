@@ -64,6 +64,7 @@ class UCurrency extends UCurrencyBase{
 		autoptr UCurrency uCurrency = new UCurrency;
 		for (int i = 0; i < values.Count(); i++){
 			UCurrencyValue value = UCurrencyValue.Cast(values.Get(i));
+			if (!value || value.Value() <= 0) continue; // a non-positive denomination makes LowestDenominationValue() 0 and breaks change-making
 			autoptr UCurrencyValue v = new UCurrencyValue(value.TypeClass(), value.Value());
 			uCurrency.Insert( v );
 		}
@@ -72,7 +73,7 @@ class UCurrency extends UCurrencyBase{
 	}
 	
 	static int GetAmount(UCurrencyValue MoneyObj, int amount){
-		if (MoneyObj){
+		if (MoneyObj && MoneyObj.Value() > 0){ // a 0-valued denomination must not divide by zero
 			return Math.Floor(amount / MoneyObj.Value());
 		} 
 		return 0;
@@ -151,6 +152,10 @@ class UCurrency extends UCurrencyBase{
 	
 	
 	void Add(string typeName, int value){
+		if (value <= 0){
+			UFLog.Err("[UF] UCurrency: ignoring non-positive denomination " + typeName);
+			return;
+		}
 		Insert(new UCurrencyValue(typeName, value));
 		m_IsSorted = false;
 	}

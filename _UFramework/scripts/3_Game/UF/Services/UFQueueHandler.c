@@ -169,7 +169,7 @@ class UQueueHandlerBase extends Managed
 {
 	protected string m_mod;
 	protected string m_queue;
-	protected Class m_obj;
+	protected autoptr UFWeakRef m_obj; // see UFWeakRef in objectcallback.c
 	protected string m_funcName;
 	protected int m_limit;
 	protected int m_LastReadCall = -1;
@@ -192,7 +192,7 @@ class UQueueHandlerBase extends Managed
     {
 		m_mod = mod;
 		m_queue = queue;
-		Class.CastTo(m_obj, obj);
+		m_obj = new UFWeakRef(obj);
 		m_funcName = funcName;
 		m_limit = limit;
 		m_PollingFrequency = pollingFrequency;
@@ -206,19 +206,17 @@ class UQueueHandlerBase extends Managed
 	 * @param queue The queue identifier
 	 * @param meta Optional queue metadata to set on creation
 	 */
-    void UQueueHandlerBase(string mod, string queue, UQueueMeta meta)
+    // Static factory: Enforce binds `new` to the first-declared constructor, so the second,
+    // write-only constructor this replaces was unreachable (dayz-modding-tool KB quirk #75).
+    static UQueueHandlerBase CreateWriter(string mod, string queue, UQueueMeta meta = NULL)
     {
-		m_mod = mod;
-		m_queue = queue;
-		m_PollingFrequency = -1;
-		m_IsDestroying = false;
-		Init(meta);
+        return new UQueueHandlerBase(mod, queue, NULL, "", meta, -1, -1);
     }
 			
 	protected void Init(UQueueMeta meta)
 	{
 		// Only start polling if we have a valid callback setup
-		if (m_PollingFrequency > 0 && m_obj && m_funcName != ""){
+		if (m_PollingFrequency > 0 && m_obj && m_obj.Get() && m_funcName != ""){
 			UF().Cron().runEndless(m_PollingFrequency, this, "CheckQueue", NULL);
 		}
 		
@@ -236,7 +234,7 @@ class UQueueHandlerBase extends Managed
 		m_IsDestroying = true;
 		
 		// Remove from cron scheduler
-		UF().Cron().Remove(this, "CheckQueue");
+		if (g_UFramework) g_UFramework.Cron().Remove(this, "CheckQueue"); // destructor may run at shutdown after the singleton is gone
 		
 		// Cancel any pending calls
 		if (m_LastReadCall > 0){
@@ -316,7 +314,7 @@ class UQueueHandlerBase extends Managed
 	 * @param cid The call ID to cancel
 	 */
 	void Cancel(int cid){
-		UF().RequestCallCancel(cid);
+		if (g_UFramework) g_UFramework.RequestCallCancel(cid); // called from the destructor, possibly at shutdown
 	}
  
 	/**
@@ -324,7 +322,8 @@ class UQueueHandlerBase extends Managed
 	 * @return Class The instance receiving callbacks
 	 */
 	Class GetInstance(){
-		return m_obj;
+		if (!m_obj) return NULL;
+		return m_obj.Get();
 	}
 	
 	/**

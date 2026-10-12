@@ -2,7 +2,7 @@
  * UFStatusCallBack
  *
  * Callback that parses a StatusObject response and dispatches it to the caller as
- * void MyCallback(int cid, int status, StatusObject data).
+ * void MyCallback(int cid, int status, string oid, StatusObject data).
  *
  * Extends UFRestCallBackBase directly (not UDBCallBack): it owns its own typed
  * dispatch and relies on super only for registry cleanup. Extending UDBCallBack
@@ -12,12 +12,13 @@
  */
 class UFStatusCallBack : UFRestCallBackBase
 {
-	protected Class Instance;
+	protected autoptr UFWeakRef m_Target; // see UFWeakRef: a Class-typed weak pointer is never auto-nulled
 	protected string Function;
 	protected string OID;
+	protected bool m_Done; // first terminal event wins - the engine may re-fire OnError (RetryCount > 1)
 
 	void UFStatusCallBack(Class instance, string function, int id, string oid){
-		Instance = instance;
+		m_Target = new UFWeakRef(instance);
 		Function = function;
 		// 'id' is -1 at construction; RegisterCall() stamps the real id into m_UFid via SetId().
 		m_UFid = id;
@@ -25,12 +26,15 @@ class UFStatusCallBack : UFRestCallBackBase
 	}
 
 	protected void Dispatch(int status, StatusObject obj){
-		if (Instance && Function != ""){
-			g_Game.GameScript.CallFunctionParams(Instance, Function, NULL, new Param4<int, int, string, autoptr StatusObject>(m_UFid, status, OID, obj));
+		Class inst = m_Target.Get();
+		if (inst && Function != ""){
+			g_Game.GameScript.CallFunctionParams(inst, Function, NULL, new Param4<int, int, string, autoptr StatusObject>(m_UFid, status, OID, obj));
 		}
 	}
 
 	override void OnError(int errorCode) {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (!UF().IsCallCanceled(m_UFid)){
 			Dispatch(UF_ERROR, NULL);
 		}
@@ -38,6 +42,8 @@ class UFStatusCallBack : UFRestCallBackBase
 	};
 
 	override void OnTimeout() {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (!UF().IsCallCanceled(m_UFid)){
 			Dispatch(UF_TIMEOUT, NULL);
 		}
@@ -45,6 +51,8 @@ class UFStatusCallBack : UFRestCallBackBase
 	};
 
 	override void OnSuccess(string data, int dataSize) {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (UF().IsCallCanceled(m_UFid)){
 			super.OnSuccess(data, dataSize);
 			return;
@@ -62,7 +70,9 @@ class UFStatusCallBack : UFRestCallBackBase
 			Dispatch(UF_ERROR, NULL);
 		} else if (obj.Status == "Success" || obj.Status == "Ok"){ // "Ok" will eventually be phased out
 			Dispatch(UF_SUCCESS, obj);
-		} else if (obj.Status == "NotFound" || obj.Status == "NotSetup"){
+		} else if (obj.Status == "NotSetup"){
+			Dispatch(UF_NOTSETUP, obj); // was folded into UF_NOTFOUND; UF_NOTSETUP exists for exactly this
+		} else if (obj.Status == "NotFound"){
 			Dispatch(UF_NOTFOUND, obj);
 		} else {
 			Dispatch(UF_ERROR, obj);

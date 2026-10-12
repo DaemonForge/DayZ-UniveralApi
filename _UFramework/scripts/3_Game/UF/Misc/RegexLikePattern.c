@@ -262,7 +262,10 @@ class URegexLikePattern
             if (pos == -1)
                 return false;
             
-            // Check anchors
+            // Check anchors. With only an end anchor the LAST occurrence is the one that can satisfy it,
+            // so 'abc$' must not fail on "abc...abc" just because the first hit is early.
+            if (m_HasEndAnchor && !m_HasStartAnchor)
+                pos = searchText.LastIndexOf(m_LiteralPrefix);
             if (m_HasStartAnchor && pos != 0)
                 return false;
             if (m_HasEndAnchor && pos + m_LiteralPrefix.Length() != tLen)
@@ -388,6 +391,7 @@ class URegexLikePattern
             
             for (int pos = start; pos <= tLen; pos++)
             {
+                if (m_HasStartAnchor && pos > 0) break; // ^ only ever matches at position 0
                 if (MatchHere(0, searchText, pos, 0, matchLen))
                 {
                     count++;

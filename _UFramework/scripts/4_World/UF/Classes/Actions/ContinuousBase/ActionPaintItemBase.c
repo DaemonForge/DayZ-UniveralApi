@@ -20,9 +20,18 @@ class ActionPaintItemBase: ActionContinuousBase
 	int SpamCounter = 0;
     string TendancyText = "";
 	string AvaibleTextureName = "";
+    override void CreateConditionComponents()
+    {
+        // The inherited dummy components skipped the distance check entirely, so a modified
+        // client could repaint any item in the world. CCTNonRuined measures the server-side object
+        // position (not the client-supplied cursor hit) and works for inventory/vicinity targets too.
+        m_ConditionItem = new CCINonRuined;
+        m_ConditionTarget = new CCTNonRuined(UAMaxDistances.DEFAULT);
+    }
+
     override string GetText()
-	{
-		
+    {
+
         return "Paint " + AvaibleTextureName;
     };
 
@@ -52,7 +61,7 @@ class ActionPaintItemBase: ActionContinuousBase
 		
 		
 		
-		if( ntarget && Spray )
+		if( ntarget && Spray && ntarget.IsSkinAllowedFor(Spray.GetPaintTendancy(), player) ) // restricted skins were stored but never enforced
 		{
 			ntarget.SetTexture(Spray.GetPaintTendancy());
 			MinusQuantity( action_data.m_MainItem, player );

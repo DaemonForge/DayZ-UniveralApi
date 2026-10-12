@@ -38,7 +38,7 @@ class UCryptoResults extends StatusObject{
 	autoptr map<string,float> Values;
 	map<string,float> Get(){
 		autoptr map<string,float> rValue = new  map<string,float>;
-		rValue.Copy(Values);
+		if (Values) rValue.Copy(Values);
 		return rValue;
 	}
 }

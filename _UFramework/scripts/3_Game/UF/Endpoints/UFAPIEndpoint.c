@@ -393,8 +393,12 @@ class UApiEndpoint extends UFBaseEndpoint {
 			DBCBX = new UNestedCallBack(new UFCallback<UCryptoResults>(cbInstance, cbFunction, oid));
 		}
 		
+		if (!from || from.Count() == 0 || to == ""){
+			Error2("[UF] [Api] Error Crypto", "'from' must be a non-empty array and 'to' a currency code"); // was dereferenced NULL twice below
+			return -1;
+		}
 		autoptr UCryptoRequest req = new UCryptoRequest(from);
-		
+
 		if ( from && from.Count() > 0 && to && DBCBX){
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(DBCBX, cid));
 			Post(endpoint, req.ToJson(), rcb);
@@ -553,7 +557,7 @@ class UApiEndpoint extends UFBaseEndpoint {
 		}
 		if (FileExist("$saves:" + ttsId + ".mp4")){
 			UFLog.Debug("PlayTTS ttsId already downloaded");
-			GetUFVideoPlayer().LoadAndPlay(ttsId, true);
+			GetUFVideoPlayer().AddToQueue(ttsId); // plays now when idle, otherwise queues behind the current clip instead of dropping it
 			return -1;
 		}
 		return TTSDownload(ttsId, GetUFVideoPlayer(), "UCBHandlePlay");

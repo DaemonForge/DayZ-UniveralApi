@@ -95,7 +95,7 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 		string endpoint = "Save/" + mod;
 
 		if (mod && jsonString && cb){
-			cb.SetOID(mod); //Only sets if not set
+			if (cb) cb.SetOID(mod); //Only sets if not set
 			autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 			Post(endpoint, jsonString, rcb);
@@ -157,7 +157,7 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 		string endpoint = "Load/" + mod;
 		
 		if (mod && cb && jsonString){
-			cb.SetOID(mod); //Only sets if not set
+			if (cb) cb.SetOID(mod); //Only sets if not set
 			autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 			Post(endpoint, jsonString, rcb);
@@ -239,7 +239,7 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 		autoptr UDBTransaction transaction = new UDBTransaction(element, value);
 		
 		if ( element && transaction && mod){
-			autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, mod);
+			autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, mod, true); // envelope route - map Status
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 			Post(endpoint, transaction.ToJson(), rcb);
 		} else {
@@ -272,7 +272,7 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 		autoptr UDBTransaction transaction = new UDBTransaction(element, value);
 		
 		if ( element && transaction && mod){
-			cb.SetOID(mod); //Only sets if not set
+			if (cb) cb.SetOID(mod); //Only sets if not set
 			autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 			autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 			Post(endpoint, transaction.ToJson(), rcb);
@@ -311,7 +311,7 @@ class UDBGlobalEndpoint extends UFBaseEndpoint {
 	int Update(string mod, string element, string value, string operation, Class cbInstance, string cbFunction) {
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != ""){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, -1, mod);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, -1, mod, true); // envelope route - map Status
 		} else {
 			DBCBX = new USilentCallBack();
 		}

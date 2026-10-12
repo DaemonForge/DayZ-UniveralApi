@@ -92,8 +92,8 @@ class UCronManager extends Managed {
 		int currentRunTime = UUtil.GetUnixInt();
 		// Only update if Unix time has advanced.
 		if (currentRunTime > m_LastRunTime) {
+			m_LastRunTime = currentRunTime; // commit first: a job that throws must not replay this second every frame
 			checkAndRun(currentRunTime);
-			m_LastRunTime = UUtil.GetUnixInt();
 		}
 	}
 	
@@ -112,12 +112,17 @@ class UCronManager extends Managed {
 		if (!m_CronFunctions) return;
 		if (m_CronFunctions.Count() < 1) return;
 		
-		// Collect functions to remove after iteration (avoid modifying array during foreach)
-		array<UCronFunction> toRemove = new array<UCronFunction>;
-		
-		// Iterate through all registered cron functions.
-		foreach(UCronFunction cronFunc : m_CronFunctions){
-			if (!cronFunc) continue; // Skip null entries
+		// Run due jobs synchronously from a strong snapshot. Deferring them through CallByName left a
+		// one-frame window that RemoveByTarget() could not cancel, so a non-Managed target (Mission*)
+		// freed in that frame was still called. The snapshot lets a job add/remove jobs (even itself)
+		// while we iterate.
+		array<autoptr UCronFunction> snapshot = new array<autoptr UCronFunction>;
+		foreach(UCronFunction cf : m_CronFunctions){
+			if (cf) snapshot.Insert(cf);
+		}
+
+		foreach(UCronFunction cronFunc : snapshot){
+			if (m_CronFunctions.Find(cronFunc) == -1) continue; // removed by an earlier job this tick
 			
 			Class obj;           // Object on which the function will be executed.
 			string funcName;     // Name of the function to execute.
@@ -126,22 +131,13 @@ class UCronManager extends Managed {
 			
 			// Check if the scheduled time for the function is due.
 			if (cronFunc.shouldAttemptCall(curTime, obj, funcName, params, shouldDelete)){
-				// Safety: verify obj is still valid before invoking (weak ref may have been nulled)
-				if (obj){
-					g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallByName(obj, funcName, params);
-				} else {
-					shouldDelete = true;
-				}
+				// Remove before the call (the snapshot keeps cronFunc alive): a one-shot job that throws must not run again.
+				// A NULL obj means the weak target was freed.
+				if (shouldDelete || !obj) RemoveByFunc(cronFunc);
+				if (obj) g_Game.GameScript.CallFunctionParams(obj, funcName, NULL, params);
+			} else if (shouldDelete){
+				RemoveByFunc(cronFunc);
 			}
-			// If flagged for removal, collect it for removal after iteration.
-			if (shouldDelete){
-				toRemove.Insert(cronFunc);
-			}
-		}
-		
-		// Remove collected functions after iteration is complete
-		foreach(UCronFunction removeFunc : toRemove){
-			RemoveByFunc(removeFunc);
 		}
 	}
 	
@@ -504,8 +500,8 @@ class UCronFunction extends Managed {
 			params = m_params;
 
 			// Object is valid, now update the scheduling information
+			m_curCount++; // count this call first so maxCount = N runs exactly N times, not N+1
 			shouldDelete = setNextbyCurent(curTime);
-			m_curCount++;
 			return true;
 		}
 		obj = NULL;

@@ -547,6 +547,6 @@ class UDBHandlerBase extends Managed {
 	 * @param cid The call ID to cancel
 	 */
 	void Cancel(int cid){
-		UF().RequestCallCancel(cid);
+		if (g_UFramework) g_UFramework.RequestCallCancel(cid); // called from the destructor, possibly at shutdown
 	}
 }

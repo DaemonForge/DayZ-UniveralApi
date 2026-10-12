@@ -129,42 +129,44 @@ class UpdateOpts {
  *   opts.AddPermission("roleId", DSPerms.VIEW_CHANNEL);
  *   opts.AddPermission("roleId", DSPerms.SEND_MESSAGES);
  */
+// Values are discord.js v14 PermissionFlagsBits names (the service's discord.js rejects the old
+// SCREAMING_SNAKE v12 names with BitFieldInvalid). The service also accepts the old names from older mod builds.
 class DSPerms {
 	
-	static string ADD_REACTIONS = "ADD_REACTIONS"; // (add new reactions to messages)
-	static string VIEW_AUDIT_LOG = "VIEW_AUDIT_LOG";
-	static string PRIORITY_SPEAKER = "PRIORITY_SPEAKER";
-	static string STREAM = "STREAM";
-	static string VIEW_CHANNEL = "VIEW_CHANNEL";
-	static string SEND_MESSAGES = "SEND_MESSAGES";
-	static string SEND_TTS_MESSAGES = "SEND_TTS_MESSAGES";
-	static string MANAGE_MESSAGES = "MANAGE_MESSAGES"; // (delete messages and reactions)
-	static string EMBED_LINKS = "EMBED_LINKS"; // (links posted will have a preview embedded)
-	static string ATTACH_FILES = "ATTACH_FILES"; 
-	static string READ_MESSAGE_HISTORY = "READ_MESSAGE_HISTORY"; // (view messages that were posted prior to opening Discord)
-	static string MENTION_EVERYONE = "MENTION_EVERYONE";
-	static string USE_EXTERNAL_EMOJIS = "USE_EXTERNAL_EMOJIS"; // (use emojis from different guilds)
-	static string CONNECT = "CONNECT"; // (connect to a voice channel)
-	static string USE_VAD = "USE_VAD"; // (use voice activity detection)
-	static string SPEAK = "SPEAK"; // (speak in a voice channel)
-	static string CREATE_INSTANT_INVITE = "CREATE_INSTANT_INVITE"; // (create invitations to the guild)
+	static string ADD_REACTIONS = "AddReactions"; // (add new reactions to messages)
+	static string VIEW_AUDIT_LOG = "ViewAuditLog";
+	static string PRIORITY_SPEAKER = "PrioritySpeaker";
+	static string STREAM = "Stream";
+	static string VIEW_CHANNEL = "ViewChannel";
+	static string SEND_MESSAGES = "SendMessages";
+	static string SEND_TTS_MESSAGES = "SendTTSMessages";
+	static string MANAGE_MESSAGES = "ManageMessages"; // (delete messages and reactions)
+	static string EMBED_LINKS = "EmbedLinks"; // (links posted will have a preview embedded)
+	static string ATTACH_FILES = "AttachFiles"; 
+	static string READ_MESSAGE_HISTORY = "ReadMessageHistory"; // (view messages that were posted prior to opening Discord)
+	static string MENTION_EVERYONE = "MentionEveryone";
+	static string USE_EXTERNAL_EMOJIS = "UseExternalEmojis"; // (use emojis from different guilds)
+	static string CONNECT = "Connect"; // (connect to a voice channel)
+	static string USE_VAD = "UseVAD"; // (use voice activity detection)
+	static string SPEAK = "Speak"; // (speak in a voice channel)
+	static string CREATE_INSTANT_INVITE = "CreateInstantInvite"; // (create invitations to the guild)
 	
 	
 	//Since there is no functions to manage the discord these permission are kinda usless but keeping them encase something changes in the future
-	static string ADMINISTRATOR = "ADMINISTRATOR";// (implicitly has all permissions, and bypasses all channel overwrites)
-	static string KICK_MEMBERS = "KICK_MEMBERS";
-	static string BAN_MEMBERS = "BAN_MEMBERS";
-	static string MANAGE_CHANNELS = "MANAGE_CHANNELS"; //(edit and reorder channels)
-	static string MANAGE_GUILD = "MANAGE_GUILD"; //  (edit the guild information, region, etc.)
-	static string VIEW_GUILD_INSIGHTS = "VIEW_GUILD_INSIGHTS";
-	static string MUTE_MEMBERS = "MUTE_MEMBERS"; //(mute members across all voice channels)
-	static string DEAFEN_MEMBERS = "DEAFEN_MEMBERS"; //(deafen members across all voice channels)
-	static string MOVE_MEMBERS = "MOVE_MEMBERS"; //(move members between voice channels)
-	static string CHANGE_NICKNAME = "CHANGE_NICKNAME";
-	static string MANAGE_NICKNAMES = "MANAGE_NICKNAMES"; //(change other members' nicknames)
-	static string MANAGE_ROLES = "MANAGE_ROLES";
-	static string MANAGE_WEBHOOKS = "MANAGE_WEBHOOKS";
-	static string MANAGE_EMOJIS = "MANAGE_EMOJIS";	
+	static string ADMINISTRATOR = "Administrator";// (implicitly has all permissions, and bypasses all channel overwrites)
+	static string KICK_MEMBERS = "KickMembers";
+	static string BAN_MEMBERS = "BanMembers";
+	static string MANAGE_CHANNELS = "ManageChannels"; //(edit and reorder channels)
+	static string MANAGE_GUILD = "ManageGuild"; //  (edit the guild information, region, etc.)
+	static string VIEW_GUILD_INSIGHTS = "ViewGuildInsights";
+	static string MUTE_MEMBERS = "MuteMembers"; //(mute members across all voice channels)
+	static string DEAFEN_MEMBERS = "DeafenMembers"; //(deafen members across all voice channels)
+	static string MOVE_MEMBERS = "MoveMembers"; //(move members between voice channels)
+	static string CHANGE_NICKNAME = "ChangeNickname";
+	static string MANAGE_NICKNAMES = "ManageNicknames"; //(change other members' nicknames)
+	static string MANAGE_ROLES = "ManageRoles";
+	static string MANAGE_WEBHOOKS = "ManageWebhooks";
+	static string MANAGE_EMOJIS = "ManageGuildExpressions";	
 }
 
 

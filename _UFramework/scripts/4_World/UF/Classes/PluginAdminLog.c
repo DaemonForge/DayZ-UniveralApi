@@ -26,6 +26,8 @@ modded class PluginAdminLog extends PluginBase
 			EntityAI theSource = EntityAI.Cast(source);
 			if (logobj && theSource ) {  // player			
 				PlayerBase sourcePlayer = PlayerBase.Cast( theSource.GetHierarchyParent() );
+				if (!sourcePlayer && theSource != player) sourcePlayer = PlayerBase.Cast( theSource ); // fists: the attacker itself is the source (vanilla fallback)
+				if (!sourcePlayer && theSource.IsTransport()) sourcePlayer = PlayerBase.Cast( Transport.Cast( theSource ).CrewDriver() ); // vehicle kills credit the driver (vanilla fallback)
 				if (sourcePlayer && sourcePlayer.GetIdentity()) {
 					logobj.ByPlayer(sourcePlayer.GetIdentity().GetId());
 				}
@@ -259,7 +261,7 @@ modded class PluginAdminLog extends PluginBase
 		array<Man> theManList = new array<Man>;
 		g_Game.GetPlayers( theManList );
 		array<autoptr ULogPlayerPos> thePlayerList = new array<autoptr ULogPlayerPos>;
-		if ( m_PlayerArray.Count() != 0 ) {	
+		if ( theManList.Count() != 0 ) { // not vanilla's m_PlayerArray: only super.PlayerList() fills it, which EnableBuiltinLogging == 2 skips	
 			for (int i = 0; i < theManList.Count(); i++ ) {
 				PlayerBase thePlayer = PlayerBase.Cast(theManList.Get(i));
 				if (thePlayer && thePlayer.GetIdentity()) { 

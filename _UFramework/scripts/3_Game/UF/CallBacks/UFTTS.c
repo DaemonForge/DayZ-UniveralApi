@@ -149,19 +149,10 @@ class UDLTTSCallback : UFCallbackBase {
 	}
 		
 	override void OnSuccess(string jsonData, int cid) {
+		// Download body is the audio file itself; the job id is the OID TTSDownload stored on us.
+		// (The TTSId parse that used to live here belongs to the Generate callback below.)
 		if (GetInstance() && Function != ""){
-			// The Generate response ({"TTSId": jobId}) carries the only copy of the job id.
-			// Forward it as the audioId (3rd param), which the caller feeds to TTSStatus/TTSDownload.
-			string ttsId = "";
-			autoptr UTTSStatus resp;
-			if (UJSONHandler<UTTSStatus>.FromString(jsonData, resp) && resp){
-				ttsId = resp.TTSId;
-			}
-			int rstatus = UF_SUCCESS;
-			if (ttsId == ""){
-				rstatus = UF_ERROR;
-			}
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, rstatus, ttsId, "Success"));
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, UF_SUCCESS, OID, "Success"));
 		}
 	}
 }
@@ -181,6 +172,12 @@ class UTTSStatusCallback : UFCallbackBase {
 			if (UJSONHandler<StatusObject>.FromString(jsonData, obj)){
 				if (obj){
 					switch (obj.Status) {
+						case "Success": // the job is finished and TTSDownload will work; used to fall through as UF_JSONERROR
+							rstatus = UF_SUCCESS;
+							break;
+						case "Pending": // still generating - poll again
+							rstatus = UF_AI_PENDING;
+							break;
 						case "NotFound":
 							rstatus = UF_NOTFOUND;
 							break;
@@ -216,7 +213,18 @@ class UGenTTSCallback : UFCallbackBase {
 		
 	override void OnSuccess(string jsonData, int cid) {
 		if (GetInstance() && Function != ""){
-			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, UF_SUCCESS, OID, "Success"));
+			// The Generate response ({"TTSId": jobId}) carries the only copy of the job id.
+			// Forward it as the audioId (3rd param), which the caller feeds to TTSStatus/TTSDownload.
+			string ttsId = "";
+			autoptr UTTSStatus resp;
+			if (UJSONHandler<UTTSStatus>.FromString(jsonData, resp) && resp){
+				ttsId = resp.TTSId;
+			}
+			int rstatus = UF_SUCCESS;
+			if (ttsId == ""){
+				rstatus = UF_ERROR;
+			}
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(cid, rstatus, ttsId, "Success"));
 		}
 	}
 }

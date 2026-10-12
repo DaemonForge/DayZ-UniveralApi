@@ -21,13 +21,16 @@
  */
 class UDBCallBack : UFRestCallBackBase
 {
-	protected Class Instance;
+	protected autoptr UFWeakRef m_Target; // see UFWeakRef: a Class-typed weak pointer is never auto-nulled
 	protected string Function;
 	protected string OID;
+	protected bool m_MapStatus; // map a 200 {Status:...} envelope (Transaction/Update/QueryUpdate/Query/Delete/SetAccess); Load/Save bodies are the caller's own document
+	protected bool m_Done; // first terminal event wins - the engine may re-fire OnError (RetryCount > 1)
 
 
 	protected Class GetInstance(){
-		return Instance;
+		if (!m_Target) return NULL;
+		return m_Target.Get();
 	}
 	
 	/**
@@ -38,8 +41,9 @@ class UDBCallBack : UFRestCallBackBase
 	 * @param id The call identifier for this request
 	 * @param oid Object identifier to pass to the callback
 	 */
-	void UDBCallBack(Class instance, string function, int id, string oid){
-		Instance = instance;
+	void UDBCallBack(Class instance, string function, int id, string oid, bool mapStatus = false){
+		m_Target = new UFWeakRef(instance);
+		m_MapStatus = mapStatus;
 		Function = function;
 		// 'id' is -1 at construction; RegisterCall() assigns the real call id into the
 		// inherited m_UFid via SetId(). Everything below uses m_UFid so the cid delivered
@@ -58,6 +62,8 @@ class UDBCallBack : UFRestCallBackBase
 	 * @param errorCode The REST error code (ERestResultState)
 	 */
 	override void OnError(int errorCode) {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnError " + UF().ErrorToString(errorCode));
 			super.OnError(errorCode);
@@ -65,7 +71,7 @@ class UDBCallBack : UFRestCallBackBase
 		}
 		int rstatus = UF_SERVERERROR;
 		if (errorCode == ERestResultState.EREST_ERROR_CLIENTERROR){
-			rstatus = UF_CLIENTERROR;
+			rstatus = UF_CLIENTERROR; // every 4xx, not only 401 - no token renewal here
 		}
 		if (GetInstance() && Function != ""){
 			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(m_UFid, rstatus, OID, "{}"));
@@ -80,6 +86,8 @@ class UDBCallBack : UFRestCallBackBase
 	 * Checks if the call was canceled before invoking the callback.
 	 */
 	override void OnTimeout() {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnTimeout");
 			super.OnTimeout();
@@ -102,6 +110,8 @@ class UDBCallBack : UFRestCallBackBase
 	 * @param dataSize Size of the response data
 	 */
 	override void OnSuccess(string data, int dataSize) {
+		if (m_Done) return; // terminal event already handled for this request (engine double-fire)
+		m_Done = true;
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnSuccess");
 			super.OnSuccess(data, dataSize);
@@ -110,6 +120,12 @@ class UDBCallBack : UFRestCallBackBase
 		int rstatus = UF_SUCCESS;
 		if (data == "{}" || data == "" || data == "{ }"){
 			rstatus = UF_EMPTY;
+		}
+		autoptr StatusObject sobj;
+		if (m_MapStatus && rstatus == UF_SUCCESS && UJSONHandler<StatusObject>.FromString(data, sobj)){
+			// A refused bounded Transaction, an Update on a missing doc or an empty Query all arrive as
+			// HTTP 200 with a Status envelope; reporting them as UF_SUCCESS let a shop hand over goods unpaid.
+			rstatus = ParseStatusCode(sobj);
 		}
 		if (GetInstance() && Function != ""){
 			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, string>(m_UFid, rstatus, OID, data));

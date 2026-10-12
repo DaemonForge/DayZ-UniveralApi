@@ -22,11 +22,11 @@ class UDBQueryUpdateResponse extends StatusObject {
 }
 
 class UDBUpdateResponse extends UDBTransactionResponse {
-	float Value;
 }
 
 class UDBTransactionResponse extends StatusObject {
-	string ID;
-	string Element;
+    float Value; // the new value - or, on a refused bounded transaction, the current one (the Update routes never send it)
+    string ID;
+    string Element;
 	string Mod;
 }

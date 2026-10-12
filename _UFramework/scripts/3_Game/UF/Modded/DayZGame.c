@@ -46,13 +46,13 @@ modded class DayZGame extends CGame
 			// unlink) it must not un-hide a widget the player toggled off
 			if (UFConfig().PromptDiscordOnConnect >= 1 && GetDiscordLoggedInWidget() && !GetDiscordLoggedInWidget().IsSet()){
 				UFLog.Debug("[Discord] Prompt on connect configured and no Discord info found");
-				GetDiscordLoggedInWidget().ShowAvatar();
+				GetDiscordLoggedInWidget().Prompt(); // one-shot: the ReCheckDiscord cron would otherwise re-show a hidden prompt every 30s
 			}
 		}
 	}
 	
 	protected bool m_UpdateDiscordWidgetShouldRetry = true;
-	protected void UpdateDiscordLoggedInWidget(){
+	void UpdateDiscordLoggedInWidget(){ // public: the avatar download callback re-runs it once the new file is on disk
 		UFLog.Debug("[Discord] UpdateDiscordLoggedInWidget");
 		if (m_discordUser && GetDiscordLoggedInWidget()){
 			// Only force visibility on this widget instance's first data load.

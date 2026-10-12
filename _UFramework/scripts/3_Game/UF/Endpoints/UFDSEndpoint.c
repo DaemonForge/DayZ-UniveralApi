@@ -154,7 +154,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		}  else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordUser>(cbInstance, cbFunction, GUID));
 		} else {
@@ -192,7 +192,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		}  else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordUser>(cbInstance, cbFunction, GUID));
 		} else {
@@ -231,7 +231,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		}  else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -266,7 +266,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordUser>(cbInstance, cbFunction, GUID));
 		} else {
@@ -300,7 +300,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -335,7 +335,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -370,7 +370,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -406,7 +406,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -444,7 +444,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, GUID, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != ""){
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, GUID));
 		} else {
@@ -483,14 +483,25 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, Name);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, Name, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, Name));
 		} else {
 			DBCBX = new USilentCallBack();
 		}
 		
-		autoptr UCreateChannelObject obj = new UCreateChannelObject(Name, UChannelCreateOptions.Cast(Options));
+		UChannelCreateOptions createOpts = UChannelCreateOptions.Cast(Options);
+		if (Options && !createOpts){
+			// A plain UChannelOptions was passed: carry its settings over instead of silently creating a default channel.
+			createOpts = new UChannelCreateOptions(Options.reason);
+			createOpts.topic = Options.topic;
+			createOpts.nsfw = Options.nsfw;
+			createOpts.parent = Options.parent;
+			createOpts.permissionOverwrites = Options.permissionOverwrites;
+			createOpts.position = Options.position;
+			createOpts.rateLimitPerUser = Options.rateLimitPerUser;
+		}
+		autoptr UCreateChannelObject obj = new UCreateChannelObject(Name, createOpts);
 		
 		string url = "Channel/Create";
 			
@@ -524,7 +535,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, id));
 		} else {
@@ -564,7 +575,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, id));
 		} else {
@@ -603,7 +614,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, id));
 		} else {
@@ -643,7 +654,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, id));
 		} else {
@@ -685,7 +696,7 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, id, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<UDiscordMessagesResponse>(cbInstance, cbFunction, id));
 		} else {
@@ -716,13 +727,17 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 			return -1;
 		}
 		int cid = -1;
-		if (baseUrl == ""){
+		if (baseUrl == "" && UFConfig()){ // the client has no config until the server's config RPC lands
 			baseUrl = UFConfig().GetBaseURL();
+		}
+		if (baseUrl == ""){
+			UFLog.Err("[UF] [DS] No base URL available yet - config not received from the server");
+			return -1;
 		}
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, PlainId);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, PlainId, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, PlainId));
 		} else {
@@ -753,13 +768,17 @@ class UniversalDSEndpoint extends UFBaseEndpoint
 			return -1;
 		}
 		int cid = -1;
-		if (baseUrl == ""){
+		if (baseUrl == "" && UFConfig()){ // the client has no config until the server's config RPC lands
 			baseUrl = UFConfig().GetBaseURL();
+		}
+		if (baseUrl == ""){
+			UFLog.Err("[UF] [DS] No base URL available yet - config not received from the server");
+			return -1;
 		}
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "" && ReturnString){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, PlainId);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, PlainId, true); // 200 Status envelope - map it
 		} else if (cbInstance && cbFunction != "") {
 			DBCBX = new UNestedCallBack(new UFCallback<StatusObject>(cbInstance, cbFunction, PlainId));
 		} else {

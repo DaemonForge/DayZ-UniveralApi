@@ -66,11 +66,16 @@ class UFVideoPlayer extends ScriptedWidgetEventHandler {
 	 * @note Stops playback, unloads video, and deletes layout widgets.
 	 */
 	void Destroy(){
+		// Cancel our pending GAMEPLAY-queue timers: that queue survives mission teardown, so a
+		// player released at mission end could still be driven (Play/Stop) by last session's timer.
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(this.Play);
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(this.Stop);
+		if (m_Video) g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(m_Video.Stop);
 		if (!m_LayoutRoot) return;
 		m_LayoutRoot.Show(false);
         if (m_Video){
 			#ifndef NO_GUI
-				m_icon.Show(false);
+				if (m_icon) m_icon.Show(false);
 	            UFLog.Debug("Stopping: " + m_Video);
 	            m_Video.Stop();
 	            m_Video.Unload();
@@ -87,10 +92,11 @@ class UFVideoPlayer extends ScriptedWidgetEventHandler {
 	 */
 	void Init(){
         if (g_Game.IsDedicatedServer()) return;
-		m_LayoutRoot = g_Game.GetWorkspace().CreateWidgets(m_LayoutPath, NULL, true);
-        m_icon = ImageWidget.Cast(m_LayoutRoot.FindAnyWidget("icon"));
 		m_VideoQueue = new TStringArray();
-		m_icon.Show(false);
+		m_LayoutRoot = g_Game.GetWorkspace().CreateWidgets(m_LayoutPath, NULL, true);
+		if (!m_LayoutRoot) return; // layout missing: Play/Stop/LoadAndPlay already no-op while m_Video is null
+		m_icon = ImageWidget.Cast(m_LayoutRoot.FindAnyWidget("icon"));
+		if (m_icon) m_icon.Show(false);
 		#ifndef NO_GUI
         m_Video = VideoWidget.Cast(m_LayoutRoot.FindAnyWidget("videoPlayer"));
         #endif
@@ -118,14 +124,17 @@ class UFVideoPlayer extends ScriptedWidgetEventHandler {
 		m_isAudioPlaying = true;
 		#ifndef NO_GUI
             UFLog.Debug("Loading Video: " + videoPath);
+            // Drop the previous clip's pending timers, or its scheduled Stop cuts this clip short.
+            g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(this.Play);
+            g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Remove(this.Stop);
             m_Video.Load(videoPath, false);
 			int playTime = m_Video.GetTotalTime();
          	m_Video.Play();
 			//m_Video.Stop();
-           	g_Game.GetCallQueue(CALL_CATEGORY_GAMEPLAY).CallLater(m_Video.Stop, 1, false);
+           	g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(m_Video.Stop, 1, false);
             UFLog.Debug("Loading Video: " + videoPath + " Time:" + playTime);
-            g_Game.GetCallQueue(CALL_CATEGORY_GAMEPLAY).CallLater(this.Play, 650, false, showIcon);
-			g_Game.GetCallQueue(CALL_CATEGORY_GAMEPLAY).CallLater(this.Stop, playTime + 990, false);
+            g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.Play, 650, false, showIcon);
+			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.Stop, playTime + 990, false);
         #endif
 
     }
@@ -181,7 +190,7 @@ class UFVideoPlayer extends ScriptedWidgetEventHandler {
         if (g_Game.IsDedicatedServer()) return;
         if (!m_Video) return;
 		#ifndef NO_GUI
-			m_icon.Show(showIcon);
+			if (m_icon) m_icon.Show(showIcon);
             UFLog.Debug("Playing Video: " + m_Video.GetTotalTime());
          	m_Video.Play();
         #endif
@@ -198,7 +207,7 @@ class UFVideoPlayer extends ScriptedWidgetEventHandler {
         if (!m_Video) return;
 		m_isAudioPlaying = false;
 		#ifndef NO_GUI
-			m_icon.Show(false);
+			if (m_icon) m_icon.Show(false);
             UFLog.Debug("Stopping: " + m_Video);
             m_Video.Stop();
             m_Video.Unload();

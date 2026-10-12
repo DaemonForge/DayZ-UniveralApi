@@ -283,11 +283,13 @@ class UFramework extends Managed {
 	 * "couldn't find call back" Error2.
 	 */
 	void CancelAllPendingCalls(){
+		m_CancelGeneration++; // before the early return: a poll chain sitting in its 1s CallLater gap has no registered cid to cancel
 		if (!m_UCallBacks || m_UCallBacks.Count() == 0) return;
 		UFLog.Info("[UFramework] Canceling " + m_UCallBacks.Count() + " pending callback(s) for mission teardown");
 		foreach (int cid, UFRestCallBackBase cb : m_UCallBacks){
 			m_CanceledCalls.Insert(cid);
 		}
+		LastRandomNumberRequestCall = -1; // its callback is being dropped; otherwise QRandom never refills again this process
 	}
 	
 	/**
@@ -607,8 +609,12 @@ class UFramework extends Managed {
 	
 	// Track pending auth requests to prevent duplicate requests
 	protected autoptr set<string> m_PendingAuthRequests = new set<string>;
+	protected autoptr set<string> m_AuthRetryScheduled = new set<string>; // GUIDs with a 3-minute GetAuth retry already queued
 	
 	protected int LastRandomNumberRequestCall = -1;
+	protected bool m_StatusRetryQueued = false; // server: one re-check of the service queued after a failed Status
+	protected bool m_StatusErrorRaised = false; // Error2 once per outage; the 60s retries log through UFLog.Err
+	protected int m_CancelGeneration = 0;       // bumped by CancelAllPendingCalls; lets deferred poll chains notice a teardown
 	
 	autoptr map<int,UFRestCallBackBase> m_UCallBacks = new map<int,UFRestCallBackBase>;
 	
@@ -654,6 +660,8 @@ class UFramework extends Managed {
 			from = schemeEnd + 3;
 		}
 		int slash = url.IndexOfFrom(from, "/");
+		int query = url.IndexOfFrom(from, "?");
+		if (query != -1 && (slash == -1 || query < slash)) slash = query; // "scheme://host?x=y": the query is request data, not part of the (immortal) context key
 		if (slash == -1){
 			return RestCore().GetRestContext(url);
 		}
@@ -810,6 +818,7 @@ class UFramework extends Managed {
 					UFLog.Err("[Init] CRITICAL: UFConfig() returned NULL on server! Cannot make Status call.");
 				} else {
 					string baseUrl = cfg.GetBaseURL();
+					if (cfg.GetServerID() == "") UFLog.Err("[Init] ServerID is empty - API logging disabled until it is set in UFramework.json");
 					if (baseUrl == "" || baseUrl == "null"){
 						UFLog.Err("[Init] CRITICAL: BaseURL is empty or null! Check UFramework.json config file.");
 					} else {
@@ -836,6 +845,15 @@ class UFramework extends Managed {
 		m_AuthRetries = 0;
 		m_LastForcedAuthRequest = 0;
 		m_LastRequestAuthRetry = 0;
+	}
+
+	/**
+	* Client: drop the cached session token. Called on mission finish so a server hop never runs
+	* the next session's init with the previous server's token.
+	*/
+	void ClearClientAuth(){
+		if (g_Game.IsServer()) return;
+		m_UFauthToken = NULL;
 	}
 
 	/**
@@ -1111,9 +1129,14 @@ class UFramework extends Managed {
 					} else {
 						UFLog.Debug("[Auth] [SERVER] Renewal request - requesting NEW fresh token for " + guid);
 					}
-					// Clear old cached token and request fresh one
-					ClearPlayerAuth(guid);
-					PreparePlayerAuth(guid);
+					// Clear old cached token and request fresh one - unless one is already in flight:
+					// ClearPlayerAuth drops the pending flag, so without this gate every RPC became a GetAuth POST.
+					if (m_PendingAuthRequests && m_PendingAuthRequests.Find(guid) != -1){
+						UFLog.Debug("[Auth] [SERVER] Auth request already in flight for " + guid + " - ignoring duplicate RPC");
+					} else {
+						ClearPlayerAuth(guid);
+						PreparePlayerAuth(guid);
+					}
 				} else {
 					UFLog.Debug("[Auth] [SERVER] Player object not found for " + guid + " yet, requesting client retry");
 					// Player object doesn't exist yet (still connecting) - NULL target works,
@@ -1160,6 +1183,13 @@ class UFramework extends Managed {
 		}
 	}
 	
+	// One queued retry per player: every failed GetAuth used to start another 3-minute chain, so a
+	// service outage piled up chains (one more per 10-minute renewal) for as long as it lasted.
+	protected void RetryGetAuth(string guid){
+		m_AuthRetryScheduled.RemoveItem(guid);
+		if (FindPlayer(guid)) Rest().GetAuth(guid);
+	}
+
 	void AuthError(string guid){
 		UFLog.Err("Auth Error for " + guid);
 		//Clear the pending flag so MissionServer.EnsureAuthDelivered retries aren't skipped as duplicates
@@ -1168,8 +1198,9 @@ class UFramework extends Managed {
 		}
 		//If Auth Token Failed just try again in 3 minutes while the player is still connected.
 		//No IsOnline() gate - the retry itself is the recovery probe when the service was down at boot
-		if (guid != "" && m_IsServer && FindPlayer(guid)){
-			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(Rest().GetAuth, 180 * 1000, false, guid);
+		if (guid != "" && m_IsServer && FindPlayer(guid) && m_AuthRetryScheduled.Find(guid) == -1){
+			m_AuthRetryScheduled.Insert(guid);
+			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.RetryGetAuth, 180 * 1000, false, guid);
 		}
 		if (!m_IsServer && !IsOnline()){
 			UF().api().Status(this, "CBStatusCheck");
@@ -1218,8 +1249,12 @@ class UFramework extends Managed {
 	 */
 	static string SanitizeWebhookName(string botName){
 		string name = botName;
-		name = StripWordCI(name, "clyde");
-		name = StripWordCI(name, "discord");
+		// Repeat until stable: stripping one word can join the halves of the other ("ClDiscordYde" -> "ClYde").
+		for (int pass = 0; pass < 8; pass++){
+			string before = name;
+			name = StripWordCI(StripWordCI(name, "clyde"), "discord");
+			if (name == before) break;
+		}
 		name.TrimInPlace();
 		// 80 CHARACTERS, not bytes - a byte-based cut would split a multi-byte name.
 		if (name.LengthUtf8() > 80){
@@ -1261,9 +1296,9 @@ class UFramework extends Managed {
 	 *
 	 * @note Six arguments with NO defaults, so this can never collide with the fire-and-forget
 	 *       overload above (reachable at 2, 3 or 4 arguments).
-	 * @note A webhook POST answers 204 with an empty body, so the response object carries no
-	 *       fields - what the success path tells you is that Discord accepted the post. A
-	 *       rejected one (deleted webhook, bad name, rate limit) lands on the error path.
+	 * @note Posted with ?wait=true so Discord answers 200 (the created message) - the success
+	 *       path tells you Discord accepted the post. A rejected one (deleted webhook, bad name,
+	 *       rate limit) lands on the error path.
 	 *
 	 * @usage int cid = UF.DiscordMessage(url, msg, name, avatar, this, "CBWebhookSent");
 	 */
@@ -1279,6 +1314,12 @@ class UFramework extends Managed {
 		if (!cbInstance || cbFunction == ""){
 			Post(webhookUrl, obj.ToJson());
 			return 0;
+		}
+		// ?wait=true makes Discord answer 200 with the created message instead of an empty 204,
+		// which UNestedCallBack would otherwise hand to the callback as an error (UF_EMPTY, NULL data).
+		if (webhookUrl.IndexOf("wait=") == -1){
+			if (webhookUrl.IndexOf("?") == -1) webhookUrl = webhookUrl + "?wait=true";
+			else webhookUrl = webhookUrl + "&wait=true"; // e.g. ...?thread_id=123
 		}
 		return Post(webhookUrl, obj.ToJson(), new UFCallback<UDiscordStatusObject>(cbInstance, cbFunction, ""));
 	}
@@ -1414,6 +1455,34 @@ class UFramework extends Managed {
 	bool IsCallPending(int cid){
 		return (m_UCallBacks && m_UCallBacks.Contains(cid));
 	}
+
+	// Changes every time CancelAllPendingCalls runs (client mission teardown). Deferred work that
+	// re-arms itself (AI agent poll chains) compares this to the value it captured when scheduled.
+	int GetCancelGeneration(){
+		return m_CancelGeneration;
+	}
+
+	// Server only: the client re-checks through AuthError / RunUFSessionInit.
+	protected void StatusError(string msg){
+		if (m_StatusErrorRaised){
+			UFLog.Err(msg);
+			return;
+		}
+		m_StatusErrorRaised = true;
+		Error2("UniversalApi", msg);
+	}
+
+	protected void QueueStatusRetry(){
+		if (!m_IsServer || m_StatusRetryQueued) return;
+		m_StatusRetryQueued = true;
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.RetryStatusCheck, 60000, false);
+	}
+
+	protected void RetryStatusCheck(){
+		m_StatusRetryQueued = false;
+		UFLog.Info("[UAPI] Re-checking webservice status");
+		api().Status(this, "CBStatusCheck");
+	}
 	
 	/**
 	 * CRON job - logs REST/callback/cron counters every 10 minutes.
@@ -1434,7 +1503,11 @@ class UFramework extends Managed {
 		{
 			return;
 		}
-		LastRandomNumberRequestCall = api().RandomNumbers(-1, this, "CBRandomNumber");
+		// Arm the guard BEFORE the call: a synchronous error callback (no REST context yet) clears it
+		// to -1, and the returned cid must not re-arm it afterwards or refills stop for good.
+		LastRandomNumberRequestCall = 0;
+		int cid = api().RandomNumbers(-1, this, "CBRandomNumber");
+		if (LastRandomNumberRequestCall != -1) LastRandomNumberRequestCall = cid;
 	}
 	
 	protected void CBRandomNumber(int cid, int status, string oid, URandomNumberResponse data){
@@ -1451,23 +1524,23 @@ class UFramework extends Managed {
 		if (status == UF_SUCCESS && data){
 			if (data.Error == "noerror"){
 				m_UFOnline = true;
+				m_StatusErrorRaised = false;
 				UFLog.Info("WebService Online Version: " + data.Version + " Mod Version: " + UF_VERSION);
 			}
-			if (data.Error == "noauth"){
+			if (data.Error == "noauth" || data.Error == "NoAuth"){ // the service sends "NoAuth"; the lowercase compare never matched
 				m_UFOnline = false;
 				UFLog.Err("Auth Key is not valid");
+				QueueStatusRetry(); // server: re-check in 60s once the operator fixes the key (no-op on the client / when one is queued)
 				if (!m_IsServer){
 					this.RequestAuthToken(false);
 				}
 			}
-			if (data.Error == "noerror" && data.Discord == "Enabled"){
-				m_UDiscordEnabled = true;
-			}
-			if (data.Discord == "Online"){
-				m_UDiscordEnabled = true;
-			}
-			if (data.OpenAI == "Online"){
-				m_UOpenAIEnabled = true;
+			// Assign, don't latch: this singleton outlives a server hop, so flags set by the previous
+			// server must be able to go false on the next one.
+			m_UDiscordEnabled = (data.Discord == "Online" || (data.Error == "noerror" && data.Discord == "Enabled"));
+			m_UOpenAIEnabled = (data.OpenAI == "Online");
+			if (data.OpenAI == "Pending") QueueStatusRetry(); // server: the service just started and its OpenAI test hasn't resolved - look again in 60s (no-op on the client)
+			if (m_UOpenAIEnabled){
 				UFLog.Info("[UAPI] OpenAI is enabled");
 			}
 			
@@ -1504,15 +1577,19 @@ class UFramework extends Managed {
 			}					
 			return;
 		} else if (status == UF_ERROR){
-			Error2("UniversalApi", "[UF] Something went wrong communicating with the webservice check to make sure it is installed correctly and the mongodb service is running correctly! URL: " + UFConfig().GetBaseURL());
+			StatusError("[UF] Something went wrong communicating with the webservice check to make sure it is installed correctly and the mongodb service is running correctly! URL: " + UFConfig().GetBaseURL());
 			m_UFOnline = false;
 		}  else if (status == UF_TIMEOUT){
-			Error2("UniversalApi", "[UF] Webservice is offline or unreachable! URL: " + UFConfig().GetBaseURL());
+			StatusError("[UF] Webservice is offline or unreachable! URL: " + UFConfig().GetBaseURL());
 			m_UFOnline = false;
 		} else {
-			Error2("UniversalApi", "[UF] Error with WebService! Status: " + status + " URL: " + UFConfig().GetBaseURL());
+			StatusError("[UF] Error with WebService! Status: " + status + " URL: " + UFConfig().GetBaseURL());
 			m_UFOnline = false;
 		}
+		// No capabilities from a service we couldn't reach - the previous server's flags must not survive a hop.
+		m_UDiscordEnabled = false;
+		m_UOpenAIEnabled = false;
+		if (!m_UFOnline) QueueStatusRetry(); // a service that was down at boot used to stay 'offline' (and OpenAI/Discord off) for the whole uptime
 		
 		// Fire ready event even on failure so mods aren't left waiting forever
 		// They can check UF().IsOpenAIEnabled() to see if AI is available.

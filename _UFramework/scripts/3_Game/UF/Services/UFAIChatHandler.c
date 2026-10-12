@@ -25,7 +25,7 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 		}
 		m_ChatId = chatId;
 		m_JsonSchema = jsonSchema;
-		Class.CastTo(m_obj, obj);
+		m_obj = new UFWeakRef(obj);
 		m_funcName = funcName;
 	}
 
@@ -68,6 +68,8 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 		UFLog.Debug("[UAIChatHandler<T>] Calling Create endpoint, SchemaLen: " + jsonSchema.Length().ToString());
 		// Create the chat with JSON response format
 		m_LastCallId = UF().AI().Create(systemMessage, "JSON", jsonSchema, model, maxHistory, new UFCallback<UAIChatCreateResponse>(this, "OnChatCreated"), "", allowedPlayers, mod);
+		m_CreateCid = m_LastCallId;
+		if (m_LastCallId == -1) m_IsCreating = false; // the request never started; stay sendable (callers get -1 / "no chat ID")
 		UFLog.Debug("[UAIChatHandler<T>] Create request sent, CID: " + m_LastCallId);
 	}
 	
@@ -80,7 +82,7 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 	override int SendMessage(string message, array<autoptr UAIChatContext> context = NULL)
 	{
 		if (m_ChatId == "") {
-			if (m_IsCreating) {
+			if (IsCreating()) {
 				// Chat is being created, queue the message
 				UFLog.Debug("[UAIChatHandler] Chat is being created, queuing message: " + message);
 				QueueMessage(message, context);
@@ -98,6 +100,7 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 		
 		// Send the message immediately
 		m_LastCallId = UF().AI().Send(m_ChatId, message, new UFAIMessageCallback<T>(this, "OnMessageResponse"), context);
+		m_SendCid = m_LastCallId;
 		
 		// Start polling timer for this message
 		if (m_PollingEnabled) {
@@ -111,15 +114,16 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 	 * Process message response callback
 	 * @param status Response status code
 	 * @param response The response object
-	 * @param callId The call ID (optional)
+	 * @param cid The call ID
 	 */
-	override void OnMessageResponse(int status, UAIChatMessageResponse response, int callId = -1)
+	override void OnMessageResponse(int cid, int status, string oid, UAIChatMessageResponse response)
 	{
+		m_SendCid = -1;
 		UFLog.Debug("[UAIChatHandler<T>] OnMessageResponse - Status: " + status + ", ChatId: " + m_ChatId);
 		
 		if (status != UF_SUCCESS) {
-			Error2("[UF] [UAIChatHandler] Message response error", "Status: " + status);
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, T>(callId, status, m_ChatId, null));
+			UFLog.Err("[UF] [UAIChatHandler] Message response error" + ": " + "Status: " + status);
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, T>(cid, status, m_ChatId, null));
 				
 			// Move to the next message in queue if this one failed
 			m_PendingMessageId = "";
@@ -164,9 +168,9 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 				bool success = js.ReadFromString(typedResponse, jsonMessage, error);
 				
 				if (!success || error != "") {
-					Error2("[UF] [UAIChatHandler] Failed to parse JSON response", error);
+					UFLog.Err("[UF] [UAIChatHandler] Failed to parse JSON response" + ": " + error);
 					UFLog.Debug("[UAIChatHandler<T>] JSON Parse Error: " + error + ", Raw: " + jsonMessage.Substring(0, Math.Min(200, jsonMessage.Length())));
-					g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, T>(callId, UF_JSONERROR, m_ChatId, null));
+					g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, T>(cid, UF_JSONERROR, m_ChatId, null));
 					
 					// Move to the next message even if parsing failed
 					m_PendingMessageId = "";
@@ -183,7 +187,7 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 			
 			UFLog.Debug("[UAIChatHandler<T>] Calling user callback: " + m_funcName);
 			// Call the callback with the parsed object
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, T>(callId, ufStatus, m_ChatId, typedResponse));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, T>(cid, ufStatus, m_ChatId, typedResponse));
 				
 			// Process next message in queue
 			ProcessMessageQueue();
@@ -191,12 +195,13 @@ class UAIChatHandler<Class T> extends UAIChatHandlerBase
 			// Start polling for a pending message
 			UFLog.Debug("[UAIChatHandler<T>] Response Pending - Starting poll, MessageId: " + response.MessageId);
 			m_PendingMessageId = response.MessageId;
+			m_PendingSendCid = cid;
 			m_PendingMessageStartTime = g_Game.GetTime() / 1000;
 			m_PendingMessageRetries = 0;
 			EnsurePollingStarted();
 		} else {
 			// Status is Error or other, just pass along the status
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, T>(callId, ufStatus, m_ChatId, null));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, T>(cid, ufStatus, m_ChatId, null));
 				
 			// Move to the next message in queue
 			m_PendingMessageId = "";
@@ -224,7 +229,7 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 			UFLog.Debug("[UStringAIChatHandler] Created with existing ChatId: " + chatId);
 		}
 		m_ChatId = chatId;
-		Class.CastTo(m_obj, obj);
+		m_obj = new UFWeakRef(obj);
 		m_funcName = funcName;
 	}
 
@@ -262,6 +267,8 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 		// UFCallback<UAIChatCreateResponse>, not <StatusObject>: OnChatCreated reads
 		// response.ChatId, which a StatusObject deserialization would drop.
 		m_LastCallId = UF().AI().Create(systemMessage, "string", "", model, maxHistory, new UFCallback<UAIChatCreateResponse>(this, "OnChatCreated"), "", allowedPlayers, mod);
+		m_CreateCid = m_LastCallId;
+		if (m_LastCallId == -1) m_IsCreating = false; // the request never started; stay sendable (callers get -1 / "no chat ID")
 		UFLog.Debug("[UStringAIChatHandler] Create request sent, CID: " + m_LastCallId);
 	}
 	
@@ -274,7 +281,7 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 	override int SendMessage(string message, array<autoptr UAIChatContext> context = NULL)
 	{
 		if (m_ChatId == "") {
-			if (m_IsCreating) {
+			if (IsCreating()) {
 				// Chat is being created, queue the message
 				UFLog.Debug("[UStringAIChatHandler] Chat is being created, queuing message: " + message);
 				QueueMessage(message, context);
@@ -292,6 +299,7 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 		
 		// Send the message immediately
 		m_LastCallId = UF().AI().Send(m_ChatId, message, new UFAIMessageCallback<string>(this, "OnMessageResponse"), context);
+		m_SendCid = m_LastCallId;
 		
 		// Start polling timer for this message
 		if (m_PollingEnabled) {
@@ -306,13 +314,14 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 	 * @param status Response status code
 	 * @param response The response object
 	 */
-	override void OnMessageResponse(int status, UAIChatMessageResponse response, int callId = -1)
+	override void OnMessageResponse(int cid, int status, string oid, UAIChatMessageResponse response)
 	{
+		m_SendCid = -1;
 		UFLog.Debug("[UStringAIChatHandler] OnMessageResponse - Status: " + status + ", ChatId: " + m_ChatId);
 		
 		if (status != UF_SUCCESS) {
-			Error2("[UF] [UStringAIChatHandler] Message response error", "Status: " + status);
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(callId, status, m_ChatId, ""));
+			UFLog.Err("[UF] [UStringAIChatHandler] Message response error" + ": " + "Status: " + status);
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(cid, status, m_ChatId, ""));
 				
 			// Move to the next message in queue if this one failed
 			m_PendingMessageId = "";
@@ -349,6 +358,7 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 			// Start polling for a pending message
 			UFLog.Debug("[UStringAIChatHandler] Response Pending - Starting poll, MessageId: " + response.MessageId);
 			m_PendingMessageId = response.MessageId;
+			m_PendingSendCid = cid;
 			m_PendingMessageStartTime = g_Game.GetTime() / 1000;
 			m_PendingMessageRetries = 0;
 			EnsurePollingStarted();
@@ -365,12 +375,12 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 		if (response && response.Status == "Success"){
 			UFLog.Debug("[UStringAIChatHandler] Success - Calling user callback: " + m_funcName);
 		// Pass the status and message string to the callback
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(callId, ufStatus, m_ChatId, response.GetMessage() ));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(cid, ufStatus, m_ChatId, response.GetMessage() ));
 		} else {
 			// Non-success status (Error/Timeout/Invalid/NotFound/Wait) or missing response:
 			// still notify the caller with the computed ufStatus so it never hangs waiting
 			// for a callback. Mirrors the typed UAIChatHandler<T> handler's else branch.
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(callId, ufStatus, m_ChatId, ""));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(cid, ufStatus, m_ChatId, ""));
 		}
 		// Process next message in queue
 		ProcessMessageQueue();
@@ -383,12 +393,12 @@ class UStringAIChatHandler extends UAIChatHandlerBase
 class UAIChatHandlerBase extends Managed
 {
 	protected string m_ChatId;
-	protected Class m_obj;
+	protected autoptr UFWeakRef m_obj; // see UFWeakRef in objectcallback.c
 	protected string m_funcName;
 	protected int m_LastCallId = -1;
 	protected string m_PendingMessageId;
 	protected string m_PendingSummaryId;
-	protected bool m_PollingEnabled = false;
+	protected bool m_PollingEnabled = true; // Send always answers "Pending": with polling off no reply ever reached the caller unless SetPolling(true) was called
 	protected int m_PollingFrequency = 1;
 	protected bool m_IsCreating = false;
 	protected string m_CreateCallbackFunc;
@@ -397,13 +407,34 @@ class UAIChatHandlerBase extends Managed
 	protected int m_PendingSummaryStartTime = 0;
 	protected int m_PendingMessageRetries = 0;
 	protected int m_PendingSummaryRetries = 0;
+	protected int m_StatusCheckCid = -1;  // in-flight MessageStatus request, -1 when none
+	protected int m_SummaryCheckCid = -1; // in-flight SummaryStatus request, -1 when none
+	protected int m_CreateCid = -1;       // in-flight Create request, -1 when none
+	protected int m_SendCid = -1;         // in-flight Send request (its reply sets m_PendingMessageId), -1 when none
+	protected int m_PendingSendCid = -1;  // Send cid of the message being polled: its reply/timeout reports this, not the poll's cid
 	
 	// Message queue system
 	protected autoptr array<autoptr UAIChatQueuedMessage> m_MessageQueue;
 	protected bool m_IsProcessingQueue = false;
 	
 	/**
-	 * Set polling configuration
+	* True while a Create request is genuinely in flight. A create whose callback was dropped
+	* (cancelled at mission teardown) used to leave m_IsCreating true forever: nothing was ever
+	* sent again and the queue grew without bound.
+	*/
+	protected bool IsCreating()
+	{
+		if (m_IsCreating && m_CreateCid != -1 && !UF().IsCallPending(m_CreateCid)) {
+			UFLog.Debug("[UAIChatHandlerBase] Create call " + m_CreateCid + " is no longer pending - clearing stuck creating state");
+			m_IsCreating = false;
+			m_CreateCid = -1;
+			ClearQueue(); // the chat will never exist: queued messages can never be sent (same as OnChatCreated's failure branch)
+		}
+		return m_IsCreating;
+	}
+
+	/**
+	* Set polling configuration
 	 * @param enabled Whether polling is enabled
 	 * @param frequency How often to poll (in seconds)
 	 */
@@ -454,7 +485,7 @@ class UAIChatHandlerBase extends Managed
 		// deadlocking the queue and pinning IsBusy() forever. m_PendingMessageId and
 		// m_IsCreating (re-checked in ProcessMessageQueue before the send) are the real
 		// busy signals.
-		if (m_PendingMessageId != "" || m_IsCreating) {
+		if (m_PendingMessageId != "" || IsCreating() || (m_SendCid != -1 && UF().IsCallPending(m_SendCid))) { // a Send whose reply is still in flight is busy too: the service answers a concurrent second send with 409
 			UFLog.Debug("[UAIChatHandlerBase] Queuing message: " + message);
 			
 			// Create and add queued message object
@@ -488,19 +519,24 @@ class UAIChatHandlerBase extends Managed
 		}
 		
 		// Skip if we're still waiting for a response or chat is still being created
-		if (m_PendingMessageId != "" || m_IsCreating) {
+		if (m_PendingMessageId != "" || IsCreating() || (m_SendCid != -1 && UF().IsCallPending(m_SendCid))) { // a Send whose reply is still in flight is busy too: the service answers a concurrent second send with 409
 			return;
 		}
 		
 		m_IsProcessingQueue = true;
-		
-		// Get the next message from the queue
+
+		// Send the next message. A synchronous failure (Send returned -1: empty text, OpenAI off) is reported to
+		// the caller, who was told 0 ("queued"); OnMessageResponse then re-enters here for the rest of the queue.
+		if (m_MessageQueue.Count() == 0) { // IsCreating() above may have self-healed and dropped the queue
+			m_IsProcessingQueue = false;
+			return;
+		}
 		UAIChatQueuedMessage nextMsg = m_MessageQueue[0];
 		m_MessageQueue.RemoveOrdered(0);
-		
-		// Send the message
 		UFLog.Debug("[UAIChatHandlerBase] Processing queued message: " + nextMsg.message);
-		SendMessage(nextMsg.message, nextMsg.context);
+		if (SendMessage(nextMsg.message, nextMsg.context) == -1) {
+			OnMessageResponse(0, UF_ERROR, m_ChatId, NULL);
+		}
 	}
 	
 	/**
@@ -534,7 +570,7 @@ class UAIChatHandlerBase extends Managed
 		if (!m_IsPollingActive) return;
 		
 		UFLog.Debug("[UAIChatHandlerBase] Stopping polling");
-		UF().Cron().Remove(this, "PollPendingOperations");
+		if (g_UFramework) g_UFramework.Cron().Remove(this, "PollPendingOperations"); // may run from the destructor at shutdown
 		m_IsPollingActive = false;
 	}
 	
@@ -554,17 +590,12 @@ class UAIChatHandlerBase extends Managed
 			int messageElapsedTime = currentTime - m_PendingMessageStartTime;
 			if (messageElapsedTime > UF_AI_CHAT_MAX_POLL_TIME) {
 				// Message timed out
-				Error2("[UF] [UAIChatHandlerBase] Message timed out after", "" + messageElapsedTime + " seconds");
+				UFLog.Err("[UF] [UAIChatHandlerBase] Message timed out after" + ": " + "" + messageElapsedTime + " seconds");
 				
-				// Treat as an error and move on
-				m_PendingMessageId = "";
-				m_PendingMessageRetries = 0;
-				
-				// Notify the callback of timeout
-				g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_TIMEOUT, m_ChatId, "Operation timed out after " + messageElapsedTime + " seconds"));
-				
-				// Process next message in queue
-				ProcessMessageQueue();
+				// Drop the status check still in flight: its late reply would otherwise be applied to the NEXT message.
+				if (m_StatusCheckCid != -1){ UF().RequestCallCancel(m_StatusCheckCid); m_StatusCheckCid = -1; }
+				// Subclass OnMessageResponse: typed Param4, clears pending state, drains the queue.
+				OnMessageResponse(m_PendingSendCid, UF_TIMEOUT, m_ChatId, NULL);
 				return;
 			}
 			
@@ -576,14 +607,15 @@ class UAIChatHandlerBase extends Managed
 			int summaryElapsedTime = currentTime - m_PendingSummaryStartTime;
 			if (summaryElapsedTime > UF_AI_CHAT_MAX_POLL_TIME) {
 				// Summary timed out
-				Error2("[UF] [UAIChatHandlerBase] Summary timed out after", "" + summaryElapsedTime + " seconds");
+				UFLog.Err("[UF] [UAIChatHandlerBase] Summary timed out after" + ": " + "" + summaryElapsedTime + " seconds");
 				
+				if (m_SummaryCheckCid != -1){ UF().RequestCallCancel(m_SummaryCheckCid); m_SummaryCheckCid = -1; } // drop the in-flight summary check
 				// Treat as an error and move on
 				m_PendingSummaryId = "";
 				m_PendingSummaryRetries = 0;
 				
 				// Notify the callback of timeout
-				g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_TIMEOUT, m_ChatId, "Summary operation timed out after " + summaryElapsedTime + " seconds"));
+				g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_TIMEOUT, m_ChatId, "Summary operation timed out after " + summaryElapsedTime + " seconds"));
 				return;
 			}
 			
@@ -602,9 +634,12 @@ class UAIChatHandlerBase extends Managed
 	protected void CheckPendingMessage()
 	{
 		if (m_PendingMessageId == "") return;
-		
+		// One status request at a time: a late reply to an older poll must not clear the next message's pending id.
+		if (m_StatusCheckCid != -1 && UF().IsCallPending(m_StatusCheckCid)) return;
+
 		UFLog.Debug("[UAIChatHandlerBase] CheckPendingMessage - MessageId: " + m_PendingMessageId + ", Elapsed: " + ((g_Game.GetTime() / 1000) - m_PendingMessageStartTime) + "s");
 		m_LastCallId = UF().AI().MessageStatus(m_PendingMessageId, new UFCallback<UAIChatMessageResponse>(this, "OnMessageStatusUpdate"));
+		m_StatusCheckCid = m_LastCallId;
 	}
 	
 	/**
@@ -621,12 +656,14 @@ class UAIChatHandlerBase extends Managed
 	 * @param status The status code
 	 * @param response The status response
 	 */
-	void OnMessageStatusUpdate(int status, UAIChatMessageResponse response)
+	void OnMessageStatusUpdate(int cid, int status, string oid, UAIChatMessageResponse response)
 	{
+		if (cid != m_StatusCheckCid) return; // stale or superseded reply (after Cancel/Reset/timeout) must not complete the current message
+		m_StatusCheckCid = -1;
 		UFLog.Debug("[UAIChatHandlerBase] OnMessageStatusUpdate - Status: " + status + ", PendingId: " + m_PendingMessageId + ", Retries: " + m_PendingMessageRetries);
 		
 		if (status != UF_SUCCESS) {
-			Error2("[UF] [UAIChatHandlerBase] Message status error", "Status: " + status);
+			UFLog.Err("[UF] [UAIChatHandlerBase] Message status error" + ": " + "Status: " + status);
 			
 			// Increment retry counter
 			m_PendingMessageRetries++;
@@ -634,17 +671,11 @@ class UAIChatHandlerBase extends Managed
 			
 			// If we've reached the retry limit, fail the message
 			if (m_PendingMessageRetries >= UF_AI_CHAT_MAX_RETRIES) {
-				Error2("[UF] [UAIChatHandlerBase] Message status check failed after", "" + m_PendingMessageRetries + " retries");
+				UFLog.Err("[UF] [UAIChatHandlerBase] Message status check failed after" + ": " + "" + m_PendingMessageRetries + " retries");
 				
-				// Clear pending state and move on
-				m_PendingMessageId = "";
-				m_PendingMessageRetries = 0;
-				
-				// Notify the callback of network error
-				g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_ERROR, m_ChatId, "Network error after " + m_PendingMessageRetries + " retries"));
-				
-				// Process next message in queue
-				ProcessMessageQueue();
+				// The subclass OnMessageResponse dispatches with its own Param4<...,T>, clears the pending
+				// state and drains the queue (a string Param4 never matched a typed handler's callback).
+				OnMessageResponse(m_PendingSendCid, UF_ERROR, m_ChatId, NULL);
 			}
 			
 			return;
@@ -659,7 +690,9 @@ class UAIChatHandlerBase extends Managed
 			m_PendingMessageId = "";
 			
 			// Forward the final status to the message handler
-			OnMessageResponse(status, response, m_LastCallId);
+			int replyCid = cid; // explicit CheckMessageStatus with nothing polled: its own cid
+			if (oldMessageId != "") replyCid = m_PendingSendCid;
+			OnMessageResponse(replyCid, status, oldMessageId, response);
 		}
 	}
 	
@@ -669,8 +702,10 @@ class UAIChatHandlerBase extends Managed
 	int CheckPendingSummary()
 	{
 		if (m_PendingSummaryId == "") return -1;
-		
+		if (m_SummaryCheckCid != -1 && UF().IsCallPending(m_SummaryCheckCid)) return m_SummaryCheckCid; // one status request at a time
+
 		m_LastCallId = UF().AI().SummaryStatus(m_PendingSummaryId, new UFCallback<UAIChatSummaryResponse>(this, "OnSummaryStatusUpdate"));
+		m_SummaryCheckCid = m_LastCallId;
 		return m_LastCallId;
 	}
 	
@@ -679,24 +714,26 @@ class UAIChatHandlerBase extends Managed
 	 * @param status The status code
 	 * @param response The summary response
 	 */
-	void OnSummaryStatusUpdate(int status, UAIChatSummaryResponse response)
+	void OnSummaryStatusUpdate(int cid, int status, string oid, UAIChatSummaryResponse response)
 	{
+		if (cid != m_SummaryCheckCid) return; // stale or superseded reply must not complete the current summary
+		m_SummaryCheckCid = -1;
 		if (status != UF_SUCCESS) {
-			Error2("[UF] [UAIChatHandlerBase] Summary status error", "Status: " + status);
+			UFLog.Err("[UF] [UAIChatHandlerBase] Summary status error" + ": " + "Status: " + status);
 			
 			// Increment retry counter
 			m_PendingSummaryRetries++;
 			
 			// If we've reached the retry limit, fail the summary
 			if (m_PendingSummaryRetries >= UF_AI_CHAT_MAX_RETRIES) {
-				Error2("[UF] [UAIChatHandlerBase] Summary status check failed after", "" + m_PendingSummaryRetries + " retries");
+				UFLog.Err("[UF] [UAIChatHandlerBase] Summary status check failed after" + ": " + "" + m_PendingSummaryRetries + " retries");
 				
 				// Clear pending state and move on
 				m_PendingSummaryId = "";
+
+				// Notify the callback of network error (reset the retry counter AFTER the message is built)
+				g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_ERROR, m_ChatId, "Network error after " + m_PendingSummaryRetries + " retries"));
 				m_PendingSummaryRetries = 0;
-				
-				// Notify the callback of network error
-				g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, UF_ERROR, m_ChatId, "Network error after " + m_PendingSummaryRetries + " retries"));
 			}
 			
 			return;
@@ -727,7 +764,9 @@ class UAIChatHandlerBase extends Managed
 			}
 			
 			// Call back with the summary
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, ufStatus, m_ChatId, response.GetSummary()));
+			// ponytail: summaries go out as a string Param4, which only matches UStringAIChatHandler callbacks;
+			// a typed UAIChatHandler<T> must pass its own callback to Summarize().
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, ufStatus, m_ChatId, response.GetSummary()));
 		}
 	}
 	
@@ -743,7 +782,12 @@ class UAIChatHandlerBase extends Managed
 			return -1;
 		}
 		
+		if (m_PendingMessageId != "" && messageId != m_PendingMessageId) {
+			Error("[UF] [UAIChatHandlerBase] Cannot check message " + messageId + " while " + m_PendingMessageId + " is pending");
+			return -1;
+		}
 		m_LastCallId = UF().AI().MessageStatus(messageId, new UFCallback<UAIChatMessageResponse>(this, "OnMessageStatusUpdate"));
+		m_StatusCheckCid = m_LastCallId;
 		return m_LastCallId;
 	}
 	
@@ -760,6 +804,7 @@ class UAIChatHandlerBase extends Managed
 		}
 		
 		m_LastCallId = UF().AI().SummaryStatus(summaryId, new UFCallback<UAIChatSummaryResponse>(this, "OnSummaryStatusUpdate"));
+		m_SummaryCheckCid = m_LastCallId;
 		return m_LastCallId;
 	}
 	
@@ -768,24 +813,32 @@ class UAIChatHandlerBase extends Managed
 	 * @param status Response status code
 	 * @param response The response object
 	 */
-	void OnChatCreated(int status, UAIChatCreateResponse response)
+	// Internal callbacks use the framework's 4-arg (cid, status, oid, data) dispatch; the old
+	// 2-arg signatures never matched, so none of these handlers ever fired.
+	void OnChatCreated(int cid, int status, string oid, UAIChatCreateResponse response)
 	{
-		UFLog.Debug("[UAIChatHandlerBase] OnChatCreated - Status: " + status + ", ResponseStatus: " + response.Status);
+		UFLog.Debug("[UAIChatHandlerBase] OnChatCreated - Status: " + status);
 		m_IsCreating = false;
-		
-		if (status != UF_SUCCESS || response.Status != "Success") {
-			Error2("[UF] [UAIChatHandlerBase] Failed to create chat", "Status: " + status);
-			UFLog.Debug("[UAIChatHandlerBase] Chat creation failed - Status: " + status + ", ResponseStatus: " + response.Status + ", Error: " + response.Error);
+
+		if (status != UF_SUCCESS || !response || response.Status != "Success") {
+			UFLog.Err("[UF] [UAIChatHandlerBase] Failed to create chat" + ": " + "Status: " + status);
+			if (response) UFLog.Debug("[UAIChatHandlerBase] Chat creation failed - ResponseStatus: " + response.Status + ", Error: " + response.Error);
 			
 			// Clear all queued messages since the chat creation failed
 			if (m_MessageQueue) {
-				UFLog.Debug("[UAIChatHandlerBase] Clearing " + m_MessageQueue.Count() + " queued messages due to creation failure");
+				int dropped = m_MessageQueue.Count();
+				UFLog.Debug("[UAIChatHandlerBase] Failing " + dropped + " queued messages due to creation failure");
 				m_MessageQueue.Clear();
+				int failStatus = status;
+				if (failStatus == UF_SUCCESS) failStatus = UF_ERROR; // 200 with a non-Success body
+				for (int i = 0; i < dropped; i++) {
+					OnMessageResponse(0, failStatus, m_ChatId, NULL); // subclass dispatch with its typed Param4; queued callers got 0 from SendMessage
+				}
 			}
 			
 			// Notify client about creation failure if callback is set
 			if (m_CreateCallbackFunc != "") {
-				g_Game.GameScript.CallFunctionParams(m_obj, m_CreateCallbackFunc, NULL, new Param4<int, int, string, bool>(m_LastCallId, status, "", false));
+				g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_CreateCallbackFunc, NULL, new Param4<int, int, string, bool>(m_LastCallId, status, "", false));
 			}
 			return;
 		}
@@ -796,7 +849,7 @@ class UAIChatHandlerBase extends Managed
 		
 		// Notify client about creation success if callback is set
 		if (m_CreateCallbackFunc != "") {
-			g_Game.GameScript.CallFunctionParams(m_obj, m_CreateCallbackFunc, NULL, new Param4<int, int, string, bool>(m_LastCallId, UF_SUCCESS, m_ChatId, true));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_CreateCallbackFunc, NULL, new Param4<int, int, string, bool>(m_LastCallId, UF_SUCCESS, m_ChatId, true));
 		}
 		
 		// Process any messages that were queued before the chat was created
@@ -837,6 +890,8 @@ class UAIChatHandlerBase extends Managed
 		m_PendingMessageId = "";
 		m_PendingSummaryId = "";
 		m_IsProcessingQueue = false;
+		m_StatusCheckCid = -1;  // their late replies are dropped by the cid check
+		m_SummaryCheckCid = -1;
 		
 		StopPolling();
 		
@@ -880,6 +935,8 @@ class UAIChatHandlerBase extends Managed
 		m_PendingMessageId = "";
 		m_PendingSummaryId = "";
 		m_IsProcessingQueue = false;
+		m_StatusCheckCid = -1;  // their late replies are dropped by the cid check
+		m_SummaryCheckCid = -1;
 		
 		StopPolling();
 		
@@ -912,11 +969,11 @@ class UAIChatHandlerBase extends Managed
 	/**
 	 * Process summarize response
 	 */
-	void OnSummarizeResponse(int status, UAIChatSummaryResponse response)
+	void OnSummarizeResponse(int cid, int status, string oid, UAIChatSummaryResponse response)
 	{
 		if (status != UF_SUCCESS) {
-			Error2("[UF] [UAIChatHandlerBase] Summarize error", "Status: " + status);
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, status, m_ChatId, ""));
+			UFLog.Err("[UF] [UAIChatHandlerBase] Summarize error" + ": " + "Status: " + status);
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, status, m_ChatId, ""));
 			return;
 		}
 		
@@ -949,7 +1006,10 @@ class UAIChatHandlerBase extends Managed
 			EnsurePollingStarted();
 		} else if (response && response.Status == "Success") {
 			// Success or error, just pass it through
-			g_Game.GameScript.CallFunctionParams(m_obj, m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, ufStatus, m_ChatId, response.GetSummary()));
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, ufStatus, m_ChatId, response.GetSummary()));
+		} else {
+			// Pending with polling off, or an error status: still tell the caller instead of going silent
+			g_Game.GameScript.CallFunctionParams(m_obj.Get(), m_funcName, NULL, new Param4<int, int, string, string>(m_LastCallId, ufStatus, m_ChatId, ""));
 		}
 	}
 	
@@ -994,11 +1054,21 @@ class UAIChatHandlerBase extends Managed
 	 */
 	void Cancel()
 	{
-		if (m_LastCallId > 0) {
-			UF().RequestCallCancel(m_LastCallId);
-			m_LastCallId = -1;
+		if (g_UFramework) { // may run at shutdown after the singleton is gone; RequestCallCancel ignores -1 and finished calls
+			g_UFramework.RequestCallCancel(m_LastCallId);
+			g_UFramework.RequestCallCancel(m_SendCid);        // m_LastCallId may since have been overwritten (SetAccess/Summarize/GetHistory)
+			g_UFramework.RequestCallCancel(m_StatusCheckCid); // ...or by the summary check of the same poll tick
+			g_UFramework.RequestCallCancel(m_SummaryCheckCid);
 		}
-		
+		m_LastCallId = -1;
+		// Abandon the in-flight work like Reset() does: a pending id left set queued every later SendMessage forever.
+		m_PendingMessageId = "";
+		m_PendingSummaryId = "";
+		m_SendCid = -1;
+		m_StatusCheckCid = -1;
+		m_SummaryCheckCid = -1;
+		ClearQueue(); // queued messages belong to the cancelled conversation (Reset() drops them too)
+
 		StopPolling();
 	}
 	
@@ -1019,7 +1089,7 @@ class UAIChatHandlerBase extends Managed
 	 */
 	bool IsBusy()
 	{
-		return m_IsCreating || m_PendingMessageId != "" || m_PendingSummaryId != "" || m_IsProcessingQueue || (m_MessageQueue && m_MessageQueue.Count() > 0);
+		return IsCreating() || (m_SendCid != -1 && UF().IsCallPending(m_SendCid)) || m_PendingMessageId != "" || m_PendingSummaryId != "" || m_IsProcessingQueue || (m_MessageQueue && m_MessageQueue.Count() > 0);
 	}
 	
 	/**
@@ -1027,9 +1097,9 @@ class UAIChatHandlerBase extends Managed
 	 * Must be implemented by derived classes
 	 * @param status Response status code
 	 * @param response The response object 
-	 * @param callId The call ID (optional)
+	 * @param cid The call ID
 	 */
-	void OnMessageResponse(int status, UAIChatMessageResponse response, int callId = -1)
+	void OnMessageResponse(int cid, int status, string oid, UAIChatMessageResponse response)
 	{
 		// To be implemented by derived classes
 	}
@@ -1047,10 +1117,13 @@ class UAIChatHandlerBase extends Managed
 		StopPolling();
 		
 		// Cancel any pending requests
-		if (m_LastCallId > 0) {
-			UF().RequestCallCancel(m_LastCallId);
-			m_LastCallId = -1;
+		if (g_UFramework) { // may run at shutdown after the singleton is gone; RequestCallCancel ignores -1 and finished calls
+			g_UFramework.RequestCallCancel(m_LastCallId);
+			g_UFramework.RequestCallCancel(m_SendCid);        // m_LastCallId may since have been overwritten (SetAccess/Summarize/GetHistory)
+			g_UFramework.RequestCallCancel(m_StatusCheckCid); // ...or by the summary check of the same poll tick
+			g_UFramework.RequestCallCancel(m_SummaryCheckCid);
 		}
+		m_LastCallId = -1;
 		
 		// Clear the message queue
 		if (m_MessageQueue) {
@@ -1076,8 +1149,8 @@ class UFAIMessageCallback<Class T> extends UFCallbackBase
 		bool success = js.ReadFromString(response, jsonData, error);
 		int rstatus = UF_JSONERROR;
 		if (!success || error != "") {
-			Error2("[UF] [UFAIMessageCallback] Failed to parse response", error);
-			g_Game.GameScript.CallFunctionParams(Instance, Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, UF_JSONERROR, OID, null));
+			UFLog.Err("[UF] [UFAIMessageCallback] Failed to parse response" + ": " + error);
+			g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, UF_JSONERROR, OID, null));
 			return;
 		}
 			rstatus = UF_SUCCESS;
@@ -1108,12 +1181,12 @@ class UFAIMessageCallback<Class T> extends UFCallbackBase
 				}
 			}
 		
-		g_Game.GameScript.CallFunctionParams(Instance, Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, rstatus, response.GetMessageId(), response));
+		g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, rstatus, response.GetMessageId(), response));
 	}
 	
 	override void OnError(int errorCode, int cid)
 	{
-		Error2("[UF] [UFAIMessageCallback] Error", "Code: " + errorCode);
-		g_Game.GameScript.CallFunctionParams(Instance, Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, errorCode, OID, null));
+		UFLog.Err("[UF] [UFAIMessageCallback] Error" + ": " + "Code: " + errorCode);
+		g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, UAIChatMessageResponse>(cid, errorCode, OID, null));
 	}
 } 

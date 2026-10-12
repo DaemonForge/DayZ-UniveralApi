@@ -62,10 +62,8 @@ class UFrameworkConfig extends Managed {
 						Save();
 					}
 				}
-				if (ConfigVersion == "1"){
+				if (ConfigVersion == "1"){ // absent keys already default through the field initializers; do not overwrite what the operator wrote
 					ConfigVersion = "2";
-					DebugLevel = "INFO";
-					LogToSeperateFile = 0;
 					Save();
 				}
 				// Apply log level from config

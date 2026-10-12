@@ -18,6 +18,7 @@
 class UDiscordUser extends StatusObject{
 		
 	string id;
+	string GUID; // player GUID this record was resolved for (filled by the service); AddRole/RemoveRole need it, not the Discord id
 	string Username;
 	
 	string GlobalName;
@@ -33,15 +34,17 @@ class UDiscordUser extends StatusObject{
 	}
 	
 	int AddRole(string roleid){
-		if (!id || !roleid) {
-			Error("[UF] [UDiscordUser] Error: Cannot add role, user ID is invalid");
+		// The AddRole route is keyed by PLAYER GUID; sending the Discord snowflake here never matched anyone.
+		if (GUID == "" || roleid == "") {
+			Error("[UF] [UDiscordUser] Error: Cannot add role, player GUID unknown (service too old?) or role id empty");
 			return -1;
 		}
-		
-		return UF().ds().AddRole(id, roleid, this, "OnRoleAdded");
+
+		return UF().ds().AddRole(GUID, roleid, this, "OnRoleAdded");
 	}
 	
-	protected void OnRoleAdded(UDiscordUser user, string discordId) {
+	// Framework callbacks are dispatched with 4 args (cid, status, oid, data); the old 2-arg form never fired.
+	void OnRoleAdded(int cid, int status, string oid, UDiscordUser user) {
 		if (user && user.Status == "Success") {
 			// Create a deep copy of the roles array to avoid pointer issues
 			if (!Roles) {
@@ -58,20 +61,20 @@ class UDiscordUser extends StatusObject{
 			
 			UFLog.Debug("[UDiscordUser] Role added successfully for user: " + id);
 		} else {
-			Error("[UF] [UDiscordUser] Failed to add role for user: " + id + " Error: " + user.Error);
+			Error("[UF] [UDiscordUser] Failed to add role for user: " + id + " Status: " + status); // user may be NULL on error
 		}
 	}
 	
 	int RemoveRole(string roleid){
-		if (!id || !roleid) {
-			Error("[UF] [UDiscordUser] Error: Cannot remove role, user ID is invalid");
+		if (GUID == "" || roleid == "") {
+			Error("[UF] [UDiscordUser] Error: Cannot remove role, player GUID unknown (service too old?) or role id empty");
 			return -1;
 		}
-		
-		return UF().ds().RemoveRole(id, roleid, this, "OnRoleRemoved");
+
+		return UF().ds().RemoveRole(GUID, roleid, this, "OnRoleRemoved");
 	}
 	
-	protected void OnRoleRemoved(UDiscordUser user, string discordId) {
+	void OnRoleRemoved(int cid, int status, string oid, UDiscordUser user) {
 		if (user && user.Status == "Success") {
 			// Create a deep copy of the roles array to avoid pointer issues
 			if (!Roles) {
@@ -88,7 +91,7 @@ class UDiscordUser extends StatusObject{
 			
 			UFLog.Debug("[UDiscordUser] Role removed successfully for user: " + id);
 		} else {
-			Error("[UF] [UDiscordUser] Failed to remove role for user: " + id + " Error: " + user.Error);
+			Error("[UF] [UDiscordUser] Failed to remove role for user: " + id + " Status: " + status); // user may be NULL on error
 		}
 	}
 }

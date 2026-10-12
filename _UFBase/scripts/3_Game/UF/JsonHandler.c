@@ -65,7 +65,7 @@ class UJSONHandler<Class T>
 		if (fh) {
 			
 			string line;
-			while (FGets(fh, line) > 0) {
+			while (FGets(fh, line) >= 0) { // a blank line returns 0, which ended the read early (vanilla JsonFileLoader loops on >= 0)
 				jsonData = jsonData + "\n" + line;
 			}
 

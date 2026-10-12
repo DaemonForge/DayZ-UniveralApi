@@ -50,6 +50,7 @@
  *   - Builds the JSON payload using the UUpdateData object.
  *
  * Request(UApiForwarder data, UFRestCallBackBase UCBX = NULL)
+ *   - DEPRECATED: the V2 service has no /Forward route (always 501). Call the target URL directly with UF.Post/UF.Get.
  *   - Forwards a custom API request using data encapsulated in a UApiForwarder object.
  *   - Registers the callback and sends the request.
  *
@@ -289,6 +290,7 @@ class UniversalRest extends Managed
 		
 		int cid = -1;
 		
+		UFLog.Err("[UF] Rest().Request is deprecated: the V2 service has no /Forward endpoint (always 501) - call the target URL directly with UF.Post/UF.Get"); // ponytail: body kept so the callback still gets its error through the normal path
 		string url = BaseUrl() + "Forward";
 		
 		if ( data && vUCBX){
@@ -301,6 +303,10 @@ class UniversalRest extends Managed
 
 	static void Log(string jsonString, UFRestCallBackBase UCBX = NULL){
 		if (!g_UFramework){
+			return;
+		}
+		if (!UFConfig() || UFConfig().ServerID == ""){ // the routes are /Logger/One/:id - an empty id is a 404 on every line (Init logs the misconfiguration once)
+			if (UCBX) UCBX.OnError(ERestResultState.EREST_ERROR); // never registered (m_UFid -1, ignored by ClearCallback); not CLIENTERROR
 			return;
 		}
 		
@@ -324,6 +330,10 @@ class UniversalRest extends Managed
 	//JsonFileLoader<array<autoptr LogObject>>.JsonMakeData(AnArrayOfYourObjects);
 	static void LogBulk(string jsonString, UFRestCallBackBase UCBX = NULL){
 		if (!g_UFramework){
+			return;
+		}
+		if (!UFConfig() || UFConfig().ServerID == ""){ // the routes are /Logger/One/:id - an empty id is a 404 on every line (Init logs the misconfiguration once)
+			if (UCBX) UCBX.OnError(ERestResultState.EREST_ERROR); // never registered (m_UFid -1, ignored by ClearCallback); not CLIENTERROR
 			return;
 		}
 		

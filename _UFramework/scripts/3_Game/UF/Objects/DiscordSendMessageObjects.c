@@ -59,7 +59,7 @@
  *   - url: A string for the embed URL.
  *   - description: A string providing the embed description.
  *   - color: An integer representing the sidebar color of the embed.
- *   - embeds: An array of UDiscordField objects representing additional fields.
+ *   - fields: An array of UDiscordField objects representing additional fields.
  *   - thumbnail: A UDiscordImage object representing the thumbnail image.
  *   - image: A UDiscordImage object representing the main image.
  *   - footer: A UDiscordFooter object representing the footer of the embed.
@@ -134,6 +134,7 @@ class UDiscordBasicMessage extends UFObject_Base {
 	
 	void UDiscordBasicMessage(string message){
 		Message = message;
+		if (Message.LengthUtf8() > 2000) Message = Message.SubstringUtf8(0, 2000); // Discord rejects longer content whole (400)
 	}
 	
 	override string ToJson(){
@@ -143,16 +144,35 @@ class UDiscordBasicMessage extends UFObject_Base {
 	
 }
 
+// Default allowed_mentions for webhook posts: relayed player text must not ping @everyone/@here/roles.
+// A caller that really wants those pings can edit `parse` (Discord values: "users", "roles", "everyone").
+class UDiscordAllowedMentions extends UFObject_Base {
+    autoptr TStringArray parse = {"users"};
+
+    override string ToJson(){
+        return UJSONHandler<UDiscordAllowedMentions>.ToString(this);
+    }
+}
+
 class UDiscordObject extends UFObject_Base {
-	string username = "";
-	string avatar_url = "";
-	string content = "";
-	autoptr array<autoptr UDiscordEmbed> embeds = new array<autoptr UDiscordEmbed>;
-	
-	override string ToJson(){
-		string jsonString = UJSONHandler<UDiscordObject>.ToString(this);
-		return jsonString;
-	}
+    string username = "";
+    string avatar_url = "";
+    string content = "";
+    autoptr array<autoptr UDiscordEmbed> embeds = new array<autoptr UDiscordEmbed>;
+    autoptr UDiscordAllowedMentions allowed_mentions = new UDiscordAllowedMentions;
+
+    override string ToJson(){
+        if (content.LengthUtf8() > 2000) content = content.SubstringUtf8(0, 2000); // Discord rejects longer content whole (400)
+        foreach (UDiscordEmbed e : embeds){
+            if (e) e.DropEmptyImages();
+        }
+        string jsonString = UJSONHandler<UDiscordObject>.ToString(this);
+        // Discord validates any url key that is present and rejects "" (50035 URL_TYPE_INVALID_URL):
+        // drop the unset ones. url/icon_url are never first in author/footer/embed; empty images were nulled above.
+        jsonString.Replace(",\"url\":\"\"", "");
+        jsonString.Replace(",\"icon_url\":\"\"", "");
+        return jsonString;
+    }
 }
 
 class UDiscordMessage extends UFObject_Base {
@@ -180,13 +200,30 @@ class UDiscordEmbed extends UFObject_Base{
 	string url = "";
 	string description = "";
 	int color = 0;
-	autoptr array<autoptr UDiscordField> embeds = new array<autoptr UDiscordField>;
+	autoptr array<autoptr UDiscordField> fields = new array<autoptr UDiscordField>; // was 'embeds': Discord's embed key is 'fields', so they never rendered
 	autoptr UDiscordImage thumbnail; 
 	autoptr UDiscordImage image; 
 	autoptr UDiscordFooter footer; 
 	
+	[NonSerialized()]
+	autoptr array<autoptr UDiscordField> embeds; // deprecated pre-v2 name: the same array as 'fields', kept so old mods still compile
+
+	void UDiscordEmbed(){
+		embeds = fields;
+	}
+
+	// Discord requires a non-empty url on thumbnail/image ("" -> 400 50035) and url is the first key there,
+	// so the ,"url":"" scrub cannot reach it - send unset images as null instead.
+	void DropEmptyImages(){
+		if (thumbnail && thumbnail.url == "") thumbnail = null;
+		if (image && image.url == "") image = null;
+	}
+
 	override string ToJson(){
+		DropEmptyImages();
 		string jsonString = UJSONHandler<UDiscordEmbed>.ToString(this);
+		jsonString.Replace(",\"url\":\"\"", "");      // see UDiscordObject.ToJson
+		jsonString.Replace(",\"icon_url\":\"\"", "");
 		return jsonString;
 	}
 }

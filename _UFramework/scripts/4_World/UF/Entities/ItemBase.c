@@ -59,8 +59,14 @@ modded class ItemBase {
 	override void EEOnCECreate() {
 		super.EEOnCECreate();
 		if(m_AvaibleSkinNames && m_AvaibleSkinNames.Count() > 0 && m_SkinPaintIdx == -1){
-			m_SkinPaintIdx = m_AvaibleSkinNames.GetRandomIndex();
-			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater( this.RefreshTextures, 100, false );
+			TIntArray publicSkins = new TIntArray;
+			for (int s = 0; s < m_AvaibleSkinNames.Count(); s++){
+				if (IsSkinAllowedFor(s, NULL)) publicSkins.Insert(s); // NULL player on the server = unrestricted skins only
+			}
+			if (publicSkins.Count() > 0){
+				m_SkinPaintIdx = publicSkins.GetRandomElement();
+				g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater( this.RefreshTextures, 100, false );
+			}
 		}
 	}
 	
@@ -247,7 +253,21 @@ modded class ItemBase {
 	 * @return Array of Steam IDs (empty = everyone allowed)
 	 */
 	TStringArray GetAllowedIds(int textureID) {
+		if (!m_AllowedIds || textureID < 0 || textureID >= m_AllowedIds.Count()) return NULL;
 		return m_AllowedIds.Get(textureID);
+	}
+
+	/**
+	* Checks the per-skin Steam-ID restriction given to RegisterTextureAndMaterial.
+	* An empty list means public. Clients hold no identities, so they always get true;
+	* the server-side action hooks are the authority.
+	*/
+	bool IsSkinAllowedFor(int textureID, PlayerBase player) {
+		TStringArray ids = GetAllowedIds(textureID);
+		if (!ids || ids.Count() == 0) return true;
+		if (!g_Game.IsServer()) return true;
+		if (!player || !player.GetIdentity()) return false;
+		return ids.Find(player.GetIdentity().GetPlainId()) != -1 || ids.Find(player.GetIdentity().GetId()) != -1;
 	}
 	
 	/**
@@ -353,12 +373,15 @@ modded class ItemBase {
 		if ( !super.OnStoreLoad( ctx, version ) ) {
 			return false;
 		}
+		// Saves written before this mod was added carry no skin data. Returning false would make the
+		// engine discard the entity (every item wiped on the first start with the mod), so keep the defaults.
 		if (!ctx.Read(m_SkinPaintIdx ))  {
-			return false;
+			m_SkinPaintIdx = -1;
+			return true;
 		}
 		int future;
 		if (!ctx.Read( future ))  {
-			return false;
+			return true;
 		}
 		return true;
 	}
@@ -432,7 +455,7 @@ modded class ItemBase {
 	 */
 	override void OnWasAttached( EntityAI parent, int slot_id ) {
 		super.OnWasAttached(parent, slot_id);
-		if(m_AvaibleSkinNames && m_AvaibleSkinNames.Count() > 0 && m_SkinPaintIdx == -1){
+		if(m_AvaibleSkinNames && m_AvaibleSkinNames.Count() > 0 && m_SkinPaintIdx != -1){ // was == -1: refreshed only UNpainted items, which RefreshTextures ignores anyway
 			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call( this.RefreshTextures );
 			if (g_Game.IsServer()){
 				g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater( this.MarkSkinRefreshNeeded, 100, false );
@@ -449,7 +472,7 @@ modded class ItemBase {
 	 */
 	override void OnWasDetached( EntityAI parent, int slot_id ) {
 		super.OnWasDetached(parent, slot_id);
-		if(m_AvaibleSkinNames && m_AvaibleSkinNames.Count() > 0 && m_SkinPaintIdx == -1){
+		if(m_AvaibleSkinNames && m_AvaibleSkinNames.Count() > 0 && m_SkinPaintIdx != -1){ // was == -1: refreshed only UNpainted items, which RefreshTextures ignores anyway
 			g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call( this.RefreshTextures );
 			if (g_Game.IsServer()){
 				g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater( this.MarkSkinRefreshNeeded );

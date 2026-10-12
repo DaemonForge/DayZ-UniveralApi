@@ -35,6 +35,7 @@ class UScriptExec
             Error2("[UF][FUNC]","Invalid syntax! Review your script. " + code);
             return;
         }
+        m_ScriptModules.Insert(module); // tracked like the Run overloads (see the ponytail note above); untracked it could never be released
         module.Call(null, "main", null); // execute
 		if (deleteFile){
 			DeleteFile(script_path);

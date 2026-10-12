@@ -28,6 +28,7 @@ class DiscordLoggedInWidget extends ScriptedWidgetEventHandler
 	protected Widget m_Root;
 	protected bool m_isSet = false;
 	protected bool m_isShowing = false;
+	protected bool m_Prompted = false; // the connect-time link prompt is one-shot per widget
     
     /**
      * Constructor: loads the Discord status widget layout.
@@ -76,7 +77,7 @@ class DiscordLoggedInWidget extends ScriptedWidgetEventHandler
         }
         if (m_Avatar)
         {
-            m_Avatar.LoadImageFile(0, avatarImagePath);
+            m_Avatar.LoadImageFile(0, avatarImagePath, true); // noCache: the avatar download rewrites this file in place
         }
 		m_isSet = true;
     }
@@ -114,6 +115,15 @@ class DiscordLoggedInWidget extends ScriptedWidgetEventHandler
 	 */
 	bool IsSet(){
 		return m_isSet;
+	}
+
+	/**
+	* One-shot link prompt (connect / first NotSetup reply): never re-shows a widget the player hid.
+	*/
+	void Prompt(){
+		if (m_Prompted) return;
+		m_Prompted = true;
+		ShowAvatar();
 	}
 	
 	/**

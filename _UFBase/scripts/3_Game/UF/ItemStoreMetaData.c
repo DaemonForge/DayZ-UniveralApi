@@ -33,7 +33,7 @@ class UMetaData extends Managed{
 	string ReadString(){return Data;}
 	int ReadInt(){return Data.ToInt();	}
 	float ReadFloat(){return Data.ToFloat();}
-	vector ReadVector(){ return Data.ToVector(); }
+	vector ReadVector(){ return Data.BeautifiedToVector(); } // new "x y z" and legacy beautified "<x, y, z>" metadata
 }
 
 

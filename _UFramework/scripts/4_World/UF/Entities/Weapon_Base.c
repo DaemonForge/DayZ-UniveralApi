@@ -51,7 +51,8 @@ modded class Weapon_Base extends Weapon {
 			DryFire(GetCurrentMuzzle());
 		Print("===========================================================================================================");
 		Print("===========================================================================================================");
-			if (data.GetInt("m_IsJammed") == 1){
+			bool jammed;
+			if (data.Read("m_IsJammed", jammed) && jammed){ // stored as "true"/"false" by Write(bool); GetInt read that as 0
 				UFLog.Debug("Setting SetJammed");
 				SetJammed(true);
 			}

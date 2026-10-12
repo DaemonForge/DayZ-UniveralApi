@@ -105,7 +105,7 @@ class UEntityStore extends UFObject_Base {
 	bool m_Flip;
 	bool m_IsInHands;
 	bool m_IsOn;
-	int m_QuickBarSlot;
+	int m_QuickBarSlot = -1; // -1 = none. 0 is a real slot, so a store captured outside a player must not bind quickbar 1 on restore
 	int m_Agents;
 	int m_Cleanness;
 	protected autoptr array<autoptr UZoneData> m_HealthZones = new array<autoptr UZoneData>;
@@ -150,8 +150,19 @@ class UEntityStore extends UFObject_Base {
 		
 	}
 		
+	// JsonMakeData is vanilla-DEPRECATED and wrong here twice over: it pretty-prints (newlines
+	// and tabs that then have to survive being nested as a STRING value inside another doc) and
+	// it DISCARDS WriteToString's success bool, so a failed serialize silently returns a
+	// half-written buffer that callers persist as if it were good - the resulting blob only
+	// fails much later, at restore, as a RapidJSON structural error. MakeData is the current
+	// API: compact and checked.
 	override string ToJson(){
-		string jsonString = JsonFileLoader<UEntityStore>.JsonMakeData(this);
+		string jsonString;
+		string error;
+		if (!JsonFileLoader<UEntityStore>.MakeData(this, jsonString, error, false)){
+			PrintToRPT("[UF] UEntityStore.ToJson failed for '" + m_Type + "': " + error);
+			return "{}";
+		}
 		return jsonString;
 	}
 	
@@ -176,7 +187,7 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Write(string var, vector data){
 		if (!m_MetaData) { m_MetaData = new array<autoptr UMetaData>;}
-		m_MetaData.Insert(new UMetaData(var, data.ToString()));
+		m_MetaData.Insert(new UMetaData(var, data.ToString(false))); // "x y z": the beautified "<x, y, z>" does not parse back with ToVector()
 		return true;
 	}
 	bool Write(string var, TStringArray data){
@@ -210,7 +221,7 @@ class UEntityStore extends UFObject_Base {
 	bool Write(string var, TVectorArray data){
 		if (!m_MetaData) { m_MetaData = new array<autoptr UMetaData>;}
 		for (int ii = 0; ii < data.Count(); ii++){
-			m_MetaData.Insert(new UMetaData(var, data.Get(ii).ToString()));
+			m_MetaData.Insert(new UMetaData(var, data.Get(ii).ToString(false)));
 		}
 		return true;
 	}
@@ -226,15 +237,18 @@ class UEntityStore extends UFObject_Base {
 	
 	
 	bool Read(string var, out bool data){
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
-				data = m_MetaData.Get(i).ReadInt();
+				string raw = m_MetaData.Get(i).ReadString();
+				data = (raw == "true" || raw == "1"); // bool.ToString() writes "true"/"false"; ToInt() read both as 0
 				return true;
 			}
 		}
 		return false;
 	}
 	bool Read(string var, out int data){
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data = m_MetaData.Get(i).ReadInt();
@@ -244,6 +258,7 @@ class UEntityStore extends UFObject_Base {
 		return false;
 	}
 	bool Read(string var, out float data){
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data = m_MetaData.Get(i).ReadFloat();
@@ -253,6 +268,7 @@ class UEntityStore extends UFObject_Base {
 		return false;
 	}
 	bool Read(string var, out vector data){
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data = m_MetaData.Get(i).ReadVector();
@@ -263,6 +279,7 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Read(string var, out TStringArray data){
 		bool found = false;
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data.Insert(m_MetaData.Get(i).ReadString());
@@ -273,6 +290,7 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Read(string var, out TIntArray data){
 		bool found = false;
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data.Insert(m_MetaData.Get(i).ReadInt());
@@ -283,6 +301,7 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Read(string var, out TFloatArray data){
 		bool found = false;
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data.Insert(m_MetaData.Get(i).ReadFloat());
@@ -293,9 +312,11 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Read(string var, out TBoolArray data){
 		bool found = false;
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
-				bool value = (m_MetaData.Get(i).ReadInt());
+				string rawB = m_MetaData.Get(i).ReadString();
+				bool value = (rawB == "true" || rawB == "1");
 				data.Insert(value);
 				found = true;
 			}
@@ -304,6 +325,7 @@ class UEntityStore extends UFObject_Base {
 	}
 	bool Read(string var, out TVectorArray data){
 		bool found = false;
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data.Insert(m_MetaData.Get(i).ReadVector());
@@ -313,6 +335,7 @@ class UEntityStore extends UFObject_Base {
 		return found;
 	}
 	bool Read(string var, out string data){
+		if (!m_MetaData) return false; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){
 				data = m_MetaData.Get(i).ReadString();
@@ -327,24 +350,28 @@ class UEntityStore extends UFObject_Base {
 	}
 	
 	int GetInt(string var){
+		if (!m_MetaData) return 0; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){return m_MetaData.Get(i).ReadInt();}
 		}
 		return 0;
 	}
 	float GetFloat(string var){
+		if (!m_MetaData) return 0; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){ return m_MetaData.Get(i).ReadFloat(); }
 		}
 		return 0;
 	}
 	vector GetVector(string var){
+		if (!m_MetaData) return vector.Zero; // NULL until the first Write(), and for docs saved without metadata
 		for(int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){ return m_MetaData.Get(i).ReadVector(); }
 		}
 		return Vector(0,0,0);
 	}
 	string GetString(string var){
+		if (!m_MetaData) return ""; // NULL for legacy docs saved without metadata (same guard as the other readers)
 		for (int i = 0; i < m_MetaData.Count(); i++){
 			if (m_MetaData.Get(i) && m_MetaData.Get(i).Is(var)){ return m_MetaData.Get(i).ReadString(); }
 		}

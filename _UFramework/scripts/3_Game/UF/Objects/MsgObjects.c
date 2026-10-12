@@ -109,11 +109,8 @@ class UReadMsg<Class T> extends UReadMsgBase {
 		Messages = new array<autoptr T>();
 	}
 	
-	void ~UReadMsg(){
-		if (Messages){
-			Messages.Clear();
-		}
-	}
+	// No destructor: Clear()ing Messages here emptied the very array the read callback had just
+	// handed to the caller, so a caller that kept it found it empty once the callback returned.
 
 	array<autoptr T> GetMessages(){
 		return Messages;
@@ -145,11 +142,7 @@ class UReadMsgString extends UReadMsgBase {
 		Messages = new TStringArray();
 	}
 	
-	void ~UReadMsgString(){
-		if (Messages){
-			Messages.Clear();
-		}
-	}
+	// No destructor - see UReadMsg<T>.
 	
 	TStringArray GetMessages(){
 		return Messages;

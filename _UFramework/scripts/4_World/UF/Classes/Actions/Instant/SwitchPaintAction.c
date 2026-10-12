@@ -36,8 +36,13 @@ class ActionChangePaintAction: ActionSingleUseBase
         if (Spray && ntarget)
 		{
       		int currentT = Spray.GetPaintTendancy();
-        	int nextT = ntarget.GetNextTendancy( currentT );
-            Spray.SetPaintTedancy( nextT );
+      		int nextT = ntarget.GetNextTendancy( currentT );
+      		// Skip skins this player may not apply (RegisterTextureAndMaterial ids); bounded by the skin count.
+      		PlayerBase painter = PlayerBase.Cast(action_data.m_Player);
+      		for (int guard = 0; guard < ntarget.GetTextureCount() && !ntarget.IsSkinAllowedFor(nextT, painter); guard++){
+      		    nextT = ntarget.GetNextTendancy(nextT);
+      		}
+      		Spray.SetPaintTedancy( nextT );
         }
     };
 };

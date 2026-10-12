@@ -8,7 +8,7 @@ class UAIChatAgentCreateCB<Class T> extends UFCallbackBase {
     
     protected UAIChatAgent<T> GetAgent(){
         UAIChatAgent<T> agent;
-        Class.CastTo(agent, Instance);
+        Class.CastTo(agent, GetInstance());
         return agent;
     }
 
@@ -33,9 +33,10 @@ class UAIChatAgentCreateCB<Class T> extends UFCallbackBase {
 }
 
 class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
-    protected Class m_Handler;
+    protected autoptr UFWeakRef m_Handler; // see UFWeakRef in objectcallback.c
     protected string m_HandlerFn;
     protected string m_PendingMessageId;
+    protected int m_Generation; // UF().GetCancelGeneration() when the poll was scheduled
     protected int m_PollRetries;
     protected int m_MaxPollRetries;
     protected int m_ToolCallDepth;
@@ -54,7 +55,7 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
     }
     
     void Init(Class handler, string handlerFn){
-        m_Handler = handler;
+        m_Handler = new UFWeakRef(handler);
         m_HandlerFn = handlerFn;
     }
     
@@ -63,14 +64,20 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
     }
     
     // Direct callback to user when agent is unavailable - ensures callback always fires
+    protected Class Handler(){
+        if (!m_Handler) return NULL;
+        return m_Handler.Get();
+    }
+
     protected void CallHandlerDirect(int cid, int status){
-        if (!m_Handler || m_HandlerFn == "") return;
-        g_Game.GameScript.CallFunctionParams(m_Handler, m_HandlerFn, NULL, new Param4<int, int, string, T>(cid, status, "", NULL));
+        Class handler = Handler();
+        if (!handler || m_HandlerFn == "") return;
+        g_Game.GameScript.CallFunctionParams(handler, m_HandlerFn, NULL, new Param4<int, int, string, T>(cid, status, "", NULL));
     }
     
     protected UAIChatAgent<T> GetAgent(){
         UAIChatAgent<T> agent;
-        Class.CastTo(agent, Instance);
+        Class.CastTo(agent, GetInstance());
         return agent;
     }
 
@@ -93,10 +100,15 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
             m_ToolCallDepth++;
             if (m_ToolCallDepth > MAX_TOOL_CALL_DEPTH){
                 UFLog.Debug("[UAIChatAgentSendCB<T>] Max tool call depth exceeded!");
-                agent.OnMessageResponse(cid, UF_ERROR, NULL, "Maximum tool call depth reached", m_Handler, m_HandlerFn);
+                agent.OnMessageResponse(cid, UF_ERROR, NULL, "Maximum tool call depth reached", Handler(), m_HandlerFn);
                 return;
             }
             
+            if (!agent.HasTool(toolResp.ToolName)){
+                // Never dispatch an unregistered name: the model could otherwise invoke any zero-arg method on the agent.
+                SubmitToolResultAndContinue(toolResp.MessageId, toolResp.ToolCallId, "Error: unknown tool '" + toolResp.ToolName + "'", cid);
+                return;
+            }
             // Get param count for this tool and execute it
             int paramCount = agent.GetToolParamCount(toolResp.ToolName);
             UFLog.Debug("[UAIChatAgentSendCB<T>] Executing tool: " + toolResp.ToolName + ", ParamCount: " + paramCount);
@@ -113,7 +125,7 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
         autoptr UAIChatMessageResponse resp = new UAIChatMessageResponse;
         if (!js.ReadFromString(resp, jsonData, error) || !resp){
             UFLog.Debug("[UAIChatAgentSendCB<T>] Failed to parse response: " + error);
-            agent.OnMessageResponse(cid, UF_JSONERROR, NULL, "Failed to parse response", m_Handler, m_HandlerFn);
+            agent.OnMessageResponse(cid, UF_JSONERROR, NULL, "Failed to parse response", Handler(), m_HandlerFn);
             return;
         }
         
@@ -124,10 +136,10 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
             string aiMessage = resp.Message;
             autoptr T typedResponse;
             if (UJSONHandler<T>.FromString(aiMessage, typedResponse)){
-                agent.OnMessageResponse(cid, UF_SUCCESS, typedResponse, aiMessage, m_Handler, m_HandlerFn);
+                agent.OnMessageResponse(cid, UF_SUCCESS, typedResponse, aiMessage, Handler(), m_HandlerFn);
             } else {
-                Error2("[UF][UAIChatAgentSendCB<T>]", "Failed to parse AI response into type T: " + aiMessage);
-                agent.OnMessageResponse(cid, UF_JSONERROR, NULL, aiMessage, m_Handler, m_HandlerFn);
+                UFLog.Log("[UF][UAIChatAgentSendCB<T>] Failed to parse AI response into type T: " + aiMessage, LOG_ERROR); // recoverable (forwarded as UF_JSONERROR); Error2 raises a VM exception
+                agent.OnMessageResponse(cid, UF_JSONERROR, NULL, aiMessage, Handler(), m_HandlerFn);
             }
         } else if (resp.Status == "Pending" || resp.Status == "Wait"){
             // Start or continue polling
@@ -139,27 +151,27 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
             UFLog.Debug("[UAIChatAgentSendCB<T>] " + resp.Status + " - MessageId: " + m_PendingMessageId + ", Retry: " + m_PollRetries + "/" + m_MaxPollRetries);
             if (m_PollRetries > m_MaxPollRetries){
                 UFLog.Debug("[UAIChatAgentSendCB<T>] Max poll retries exceeded, timing out");
-                agent.OnMessageResponse(cid, UF_TIMEOUT, NULL, "", m_Handler, m_HandlerFn);
+                agent.OnMessageResponse(cid, UF_TIMEOUT, NULL, "", Handler(), m_HandlerFn);
                 return;
             }
             // Create a NEW callback for polling IMMEDIATELY - don't use CallLater on 'this'
             // because 'this' will be deleted after OnSuccess returns (UNestedCallBack cleanup).
             // The new callback will schedule its own delayed poll.
             autoptr UAIChatAgentSendCB<T> pollCB = new UAIChatAgentSendCB<T>(agent, "");
-            pollCB.Init(m_Handler, m_HandlerFn);
+            pollCB.Init(Handler(), m_HandlerFn);
             pollCB.SetPollState(m_PendingMessageId, m_PollRetries, m_ToolCallDepth, m_MaxPollRetries);
             pollCB.ScheduleDelayedPoll(agent, cid);
         } else if (resp.Status == "NotFound"){
             UFLog.Debug("[UAIChatAgentSendCB<T>] NotFound status received");
-            agent.OnMessageResponse(cid, UF_NOTFOUND, NULL, "", m_Handler, m_HandlerFn);
+            agent.OnMessageResponse(cid, UF_NOTFOUND, NULL, "", Handler(), m_HandlerFn);
         } else if (resp.Status == "ToolCall"){
             // Should have been caught above, but handle edge case
             UFLog.Debug("[UAIChatAgentSendCB<T>] Unexpected ToolCall status in message response");
-            agent.OnMessageResponse(cid, UF_ERROR, NULL, "Unexpected ToolCall status", m_Handler, m_HandlerFn);
+            agent.OnMessageResponse(cid, UF_ERROR, NULL, "Unexpected ToolCall status", Handler(), m_HandlerFn);
         } else {
             // Error or unknown status
             UFLog.Debug("[UAIChatAgentSendCB<T>] Error or unknown status: " + resp.Status);
-            agent.OnMessageResponse(cid, UF_ERROR, NULL, "", m_Handler, m_HandlerFn);
+            agent.OnMessageResponse(cid, UF_ERROR, NULL, "", Handler(), m_HandlerFn);
         }
     }
     
@@ -173,12 +185,12 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
         
         // Create a callback that continues with the same handler
         autoptr UAIChatAgentSendCB<T> continueCB = new UAIChatAgentSendCB<T>(agent, "");
-        continueCB.Init(m_Handler, m_HandlerFn);
+        continueCB.Init(Handler(), m_HandlerFn);
         continueCB.SetToolCallDepth(m_ToolCallDepth);
         
         // Submit the tool result
         UFAIChatEndpoint ai = UF().AI();
-        ai.SubmitToolResult(messageId, toolCallId, result, continueCB);
+        if (ai.SubmitToolResult(messageId, toolCallId, result, continueCB) == -1) agent.OnMessageResponse(cid, UF_ERROR, NULL, "SubmitToolResult request failed", Handler(), m_HandlerFn); // -1 = no callback will ever fire
     }
     
     void SetPollState(string messageId, int pollRetries, int toolCallDepth, int maxRetries = 90){
@@ -193,11 +205,15 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
         UFLog.Debug("[UAIChatAgentSendCB<T>] ScheduleDelayedPoll - CID: " + cid + ", MessageId: " + m_PendingMessageId);
         // Store a reference to prevent garbage collection until CallLater fires
         agent.AddPendingPollCallback(this);
+        m_Generation = UF().GetCancelGeneration();
         GetGame().GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(ExecutePoll, 1000, false, cid);
     }
     
     protected void ExecutePoll(int cid){
         UFLog.Debug("[UAIChatAgentSendCB<T>] ExecutePoll - CID: " + cid + ", MessageId: " + m_PendingMessageId);
+        // The agent's pending list may hold our only strong ref (the call queue holds none):
+        // RemovePendingPollCallback below must not free this object while it is still executing.
+        autoptr UAIChatAgentSendCB<T> keepAlive = this;
         UAIChatAgent<T> agent = GetAgent();
         
         // Clear the agent's reference to us since we're about to make the API call
@@ -205,6 +221,12 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
             agent.RemovePendingPollCallback(this);
         }
         
+        if (m_Generation != UF().GetCancelGeneration()) {
+            // CancelAllPendingCalls ran while we sat in the CallLater gap (no cid registered, so it could not
+            // cancel us): drop silently, like a cancelled REST call - the handler may be a freed non-Managed mission.
+            UFLog.Debug("[UAIChatAgentSendCB<T>] ExecutePoll - calls were cancelled, dropping poll chain");
+            return;
+        }
         if (!agent) {
             UFLog.Debug("[UAIChatAgentSendCB<T>] ExecutePoll - Agent is null, failing safely");
             CallHandlerDirect(cid, UF_ERROR);
@@ -213,14 +235,14 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
         
         if (m_PendingMessageId == "") {
             UFLog.Debug("[UAIChatAgentSendCB<T>] ExecutePoll - MessageId is empty, failing safely");
-            CallHandlerDirect(cid, UF_ERROR);
+            agent.OnMessageResponse(cid, UF_ERROR, NULL, "No message ID to poll", Handler(), m_HandlerFn); // through the agent so m_Sending is reset
             return;
         }
         
         UFAIChatEndpoint ai = UF().AI();
         // 'this' will be wrapped in UNestedCallBack and deleted after the call completes
         // That's fine - OnSuccess will create a new callback for the next poll if needed
-        ai.MessageStatus(m_PendingMessageId, this);
+        if (ai.MessageStatus(m_PendingMessageId, this) == -1) agent.OnMessageResponse(cid, UF_ERROR, NULL, "MessageStatus request failed", Handler(), m_HandlerFn); // -1 = no callback will ever fire
     }
 
     override void OnError(int errorCode, int cid){
@@ -231,6 +253,6 @@ class UAIChatAgentSendCB<Class T> extends UFCallbackBase {
             CallHandlerDirect(cid, errorCode);
             return;
         }
-        agent.OnMessageResponse(cid, errorCode, NULL, "", m_Handler, m_HandlerFn);
+        agent.OnMessageResponse(cid, errorCode, NULL, "", Handler(), m_HandlerFn);
     }
 }

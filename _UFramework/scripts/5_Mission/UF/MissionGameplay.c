@@ -71,10 +71,10 @@ modded class MissionGameplay extends MissionBase
 		// Aggressive startup retry: Check at 5s, 15s, 30s, 60s if no token received
 		// Initial connection can have packet loss or timing issues with server
 		m_StartupAuthRetries = 0;
+		// One queued timer at a time (StartupAuthRetry chains 15s, 30s, 60s itself): the call queue's
+		// Remove(fn) in OnMissionFinish is only documented to drop "a specific call", so four queued
+		// entries could leave three firing on this freed, non-Managed mission after an early disconnect.
 		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.StartupAuthRetry, 5000, false);  // 5s
-		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.StartupAuthRetry, 15000, false); // 15s
-		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.StartupAuthRetry, 30000, false); // 30s
-		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.StartupAuthRetry, 60000, false); // 60s
 		
 		#ifndef NO_GUI
 		m_UFVideoPlayer = new UFVideoPlayer();
@@ -101,6 +101,9 @@ modded class MissionGameplay extends MissionBase
 		// Suppress in-flight REST responses that would land after teardown
 		// (server transfer disconnect/reconnect window)
 		UF().CancelAllPendingCalls();
+		// Drop this server's token: StartupAuthRetry on the next server would otherwise run the
+		// session init with it, and the real token arriving later could not re-run that init.
+		UF().ClearClientAuth();
 		// null (not force-delete): releases the ref so the destructor runs safely
 		m_UFVideoPlayer = null;
 		//Release the Discord widget too - the global ref would otherwise keep its
@@ -206,6 +209,13 @@ modded class MissionGameplay extends MissionBase
 				return;
 			}
 
+			// Chain the next attempt (5s, 15s, 30s, 60s after mission start) - see the schedule in OnInit.
+			int nextDelay = 0;
+			if (m_StartupAuthRetries == 1) nextDelay = 10000;
+			else if (m_StartupAuthRetries == 2) nextDelay = 15000;
+			else if (m_StartupAuthRetries == 3) nextDelay = 30000;
+			if (nextDelay > 0) g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(this.StartupAuthRetry, nextDelay, false);
+
 			// A valid token is already cached but init hasn't run for THIS mission
 			// (e.g. the token arrived during the connect phase, before this mission
 			// existed, so UFramework's per-token notify hit the previous mission).
@@ -241,6 +251,16 @@ modded class MissionGameplay extends MissionBase
         // Check whether both the CTRL key and the L key are pressed.
         // KeyCode.KC_LCONTROL represents CTRL (left or right if you wish, adjust if necessary).
         // KeyCode.KC_L represents the L key.
+        UIManager ui = g_Game.GetUIManager();
+        if (ui && (ui.GetMenu() || ui.IsMenuOpen(MENU_CHAT_INPUT)))
+        {
+            // Typing in chat or browsing a menu: a raw KeyState hotkey must not fire, and a press that
+            // started before the menu opened must not turn into a tap (URL open) on release.
+            m_DiscordKeyDown = false;
+            m_DiscordKeyDownTime = 0;
+            m_HoldActionTriggered = false;
+            return;
+        }
         bool isCtrlDown = (KeyState(KeyCode.KC_LCONTROL) > 0);
         bool isLDown = (KeyState(KeyCode.KC_L) > 0);
         bool isDiscordKeyPressed = isCtrlDown && isLDown;
@@ -277,6 +297,7 @@ modded class MissionGameplay extends MissionBase
             {
                 // Open the URL. This will not execute if the hotkey was held.
                 g_Game.OpenURL(UF().ds().Link());
+				UF().Cron().Remove(this, "ReCheckDiscord"); // one recheck job at a time, however many taps
 				UF().Cron().runEndCount(30, 20, this, "ReCheckDiscord", NULL);
             }
             // Reset the key state tracking.

@@ -37,6 +37,9 @@ class UFDLDiscordAvatarCallback : UFRestCallBackBase
 			}
         	UFLog.Debug("[UFDLDiscordAvatarCallback] Saving " + filename + " Size: " + dataSize);
             UUtil.SaveBase64ToFileSplit(data, filename);
+            // The widget may already show the previous (other account's) file at this path - refresh it
+            // once the split save has landed instead of waiting for the 30-minute profile refresh.
+            g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).CallLater(g_Game.UpdateDiscordLoggedInWidget, 250, false);
 
 			super.OnSuccess(data,dataSize);
 			return

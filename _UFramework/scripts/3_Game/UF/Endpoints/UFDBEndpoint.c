@@ -207,7 +207,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;	
 		string endpoint = "Save/" + oid + "/" + mod;
 		
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 		
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -289,7 +289,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		string endpoint = "SecureSave/" + oid + "/" + mod;
 		string body = "{\"Access\":" + access.ToJson() + ",\"Data\":" + jsonString + "}";
 
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -373,7 +373,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 
 		autoptr UFRestCallBackBase ncb;
 		if (cbInstance && cbFunction != "") {
-			ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid);
+			ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid, true); // envelope route - map Status
 		} else {
 			ncb = new USilentCallBack();
 		}
@@ -411,7 +411,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		string endpoint = "Load/" + oid + "/" + mod;
 		
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 		
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -482,7 +482,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		string endpoint = "Query/" + mod;
 				
-		cb.SetOID(mod);
+		if (cb) cb.SetOID(mod);
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, query.ToJson(), rcb);
@@ -518,7 +518,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		string endpoint = "Query/" + mod;
 				
-		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, "");
+		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, "", true); // envelope route - map Status
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, query.ToJson(), rcb);
 		
@@ -610,7 +610,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UDBTransaction transaction = new UDBTransaction(element, value);
 		
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 			
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -651,7 +651,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UDBValidatedTransaction transaction = new UDBValidatedTransaction(element, value, min, max);
 		
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 		
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -691,7 +691,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UDBTransaction transaction = new UDBTransaction(element, value);
 		
-		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid);
+		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid, true); // envelope route - map Status
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, transaction.ToJson(), rcb);
 		
@@ -731,7 +731,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UDBValidatedTransaction transaction = new UDBValidatedTransaction(element, value, min, max);
 		
-		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid);
+		autoptr UFRestCallBackBase ncb = new UDBCallBack(cbInstance, cbFunction, cid, oid, true); // envelope route - map Status
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, transaction.ToJson(), rcb);
 		if (cid == -1){
@@ -806,7 +806,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UUpdateData updatedata = new UUpdateData(element, value, operation);
 		
-		cb.SetOID(oid); //Only sets if not set
+		if (cb) cb.SetOID(oid); //Only sets if not set
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, updatedata.ToJson(), rcb);
@@ -843,7 +843,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != ""){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, oid);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, oid, true); // envelope route - map Status
 		} else {
 			DBCBX = new USilentCallBack();
 		}
@@ -928,7 +928,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 
 		autoptr UDBQueryUpdate updatedata = new UDBQueryUpdate(query, element, value, operation);
 
-		cb.SetOID(mod); //Only sets if not set
+		if (cb) cb.SetOID(mod); //Only sets if not set
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
 		Post(endpoint, updatedata.ToJson(), rcb);
@@ -966,7 +966,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != ""){
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, mod);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, mod, true); // envelope route - map Status
 		} else {
 			DBCBX = new USilentCallBack();
 		}
@@ -1006,7 +1006,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		int cid = -1;
 		string endpoint = "Delete/" + oid + "/" + mod;
 		
-		cb.SetOID(oid);
+		if (cb) cb.SetOID(oid);
 		
 		autoptr UNestedCallBack ncb = new UNestedCallBack(cb);
 		autoptr RestCallback rcb = RestCallback.Cast(g_UFramework.RegisterCall(ncb, cid));
@@ -1042,7 +1042,7 @@ class UDBEndpoint extends UFBaseEndpoint {
 		
 		autoptr UFRestCallBackBase DBCBX;
 		if (cbInstance && cbFunction != "") {
-			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, oid);
+			DBCBX = new UDBCallBack(cbInstance, cbFunction, cid, oid, true); // envelope route - map Status
 		} else {
 			DBCBX = new USilentCallBack();
 		}

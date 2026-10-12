@@ -75,8 +75,9 @@ class UUtil extends UUtilBase {
 		string pathpattern = directory + "\\*";
 		
 		//Search for files in file directory
-		FindFileHandle fileHandler = FindFile(pathpattern, fileName, fileAttr, flags);
-		
+		FindFileHandle fileHandler = FindFile(pathpattern, fileName, fileAttr, FindFileFlags.DIRECTORIES);
+		if (!fileHandler) return fileList;
+
 		bool found = true;
 	    while ( found ) {//while there are files loop through looking for more
 		    if ( fileAttr ) {
@@ -85,7 +86,8 @@ class UUtil extends UUtilBase {
 		    }
 			found = FindNextFile(fileHandler, fileName, fileAttr);
 	    }
-		return fileList; 
+		CloseFindFile(fileHandler); // native handle, never released by script scope
+		return fileList;
 	};
 	
 	/**
@@ -367,15 +369,23 @@ class UUtil extends UUtilBase {
 	static int GetDateInt() {
 		int yr, mth, day;
 		GetYearMonthDay(yr, mth, day);
-		int count = day;
-		for (int i = 0; i < (mth - 1); i++){
-			count = count + DaysInMonth[i];
-			if (IsLeapYear(yr) && i == 1){
-				count++;
-			}
-		}
-		count = count + Math.Floor((yr - UnixStartYear) * 365.25);
-		return count;
+		return DaysSinceEpoch(yr, mth, day);
+	}
+
+	/**
+	* Days since 1970-01-01 for a civil date (Howard Hinnant's days_from_civil, integer-only).
+	* Replaces `day + floor((yr - 1970) * 365.25)`, which repeated a day number on every Jan 1
+	* after a leap year: GetUnixInt() went back 24h and the cron manager stalled for a day.
+	*/
+	static int DaysSinceEpoch(int yr, int mth, int day) {
+		if (mth <= 2) yr = yr - 1;
+		int era = yr / 400;
+		int yoe = yr - era * 400;
+		int mp = mth + 9;
+		if (mth > 2) mp = mth - 3;
+		int doy = (153 * mp + 2) / 5 + day - 1;
+		int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+		return era * 146097 + doe - 719468;
 	}
 	
 	//Get Days since JAN 01 1970
@@ -390,15 +400,7 @@ class UUtil extends UUtilBase {
 	static int GetUTCDateInt() {
 		int yr, mth, day;
 		GetYearMonthDayUTC(yr, mth, day);
-		int count = day;
-		for (int i = 0; i < (mth - 1); i++){
-			count = count + DaysInMonth[i];
-			if (IsLeapYear(yr) && i == 1){
-				count++;
-			}
-		}
-		count = count + Math.Floor((yr - UnixStartYear) * 365.25);
-		return count;
+		return DaysSinceEpoch(yr, mth, day);
 	}
 	
 	//Gets the current unix time stamp for the current server timezone
@@ -413,8 +415,16 @@ class UUtil extends UUtilBase {
 	 */
 	static int GetUnixInt() {
 		int hr, min, sec;
+		// Date and time are two native reads: bracket the time with two date reads so a midnight
+		// rollover between them cannot pair 23:59:59 with the new day (+86399 s, which froze the cron loop for a day).
+		int dateInt = GetDateInt();
 		GetHourMinuteSecond(hr, min, sec);
-		return (GetDateInt() * 86400) + (hr * 3600) + (min * 60) + sec;
+		int dateAfter = GetDateInt();
+		if (dateAfter != dateInt){
+			dateInt = dateAfter;
+			GetHourMinuteSecond(hr, min, sec);
+		}
+		return (dateInt * 86400) + (hr * 3600) + (min * 60) + sec;
 	}
 	
 	// Gets the current unix time stamp at UTC
@@ -429,8 +439,14 @@ class UUtil extends UUtilBase {
 	 */
 	static int GetUTCUnixInt() {
 		int hr, min, sec;
+		int dateInt = GetUTCDateInt(); // see GetUnixInt: guard against a midnight rollover between the two reads
 		GetHourMinuteSecondUTC(hr, min, sec);
-		return (GetUTCDateInt() * 86400) + (hr * 3600) + (min * 60) + sec;
+		int dateAfter = GetUTCDateInt();
+		if (dateAfter != dateInt){
+			dateInt = dateAfter;
+			GetHourMinuteSecondUTC(hr, min, sec);
+		}
+		return (dateInt * 86400) + (hr * 3600) + (min * 60) + sec;
 	}
 	
 	/**
@@ -551,17 +567,26 @@ class UUtil extends UUtilBase {
 	 */
 	static void UnixToDateTime(int unixTime, out int year, out int month, out int day, out int hour, out int minute, out int second)
 	{
-		// Extract time of day
+		// Floor-normalise: Enforce's / and % truncate toward zero, so a negative timestamp (UTC-to-local
+		// of a small value, or a wrapped post-2038 value) used to yield negative hour/minute/second.
+		int totalDays = unixTime / 86400;
 		int timeOfDay = unixTime % 86400;
+		if (timeOfDay < 0){
+			timeOfDay = timeOfDay + 86400;
+			totalDays--;
+		}
 		hour = timeOfDay / 3600;
 		minute = (timeOfDay % 3600) / 60;
 		second = timeOfDay % 60;
-		
-		// Calculate total days since epoch
-		int totalDays = unixTime / 86400;
-		
-		// Find the year
+
+		// Find the year (walk back first for dates before 1970)
 		year = UnixStartYear;
+		while (totalDays < 0){
+			year--;
+			int daysInPrevYear = 365;
+			if (IsLeapYear(year)) daysInPrevYear = 366;
+			totalDays = totalDays + daysInPrevYear;
+		}
 		while (true)
 		{
 			int daysInYear = 365;

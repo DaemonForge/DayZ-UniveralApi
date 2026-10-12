@@ -211,6 +211,7 @@ modded class PlayerBase extends ManBase{
 			UFLog.Err("URemoveMoney: Currency key: " + key + " is not configured");
 			return 2;
 		}
+		currency.SortCurrency(); // both loops below assume highest-first (LowestDenominationValue() used to sort as a side effect)
 		int Return = 0;
 		int AmountToRemove = Amount;
 		//Enumerate the inventory once and share it across all removal passes
@@ -222,7 +223,7 @@ modded class PlayerBase extends ManBase{
 			}
 			AmountToRemove = URemoveMoneyInventory(key, currency.Get(i), AmountToRemove, itemsArray);
 		}
-		if (AmountToRemove >= currency.LowestDenominationValue()){ // Now to delete a larger bill and make change
+		if (AmountToRemove > 0){ // Now to delete a larger bill and make change. A remainder below the lowest denomination breaks a bill too (rounds in the house's favour) instead of being silently waived
 			bool ChangeMade = false;
 			for (int j = currency.LastIndex(); j >= 0; j--){
 				int NewAmountToRemove = URemoveMoneyInventory(key, currency.Get(j), currency.Get(j).Value(), itemsArray);
@@ -242,8 +243,6 @@ modded class PlayerBase extends ManBase{
 				this.UpdateInventoryMenu();
 				return 3;
 			}
-		} else if (AmountToRemove > 0){
-			UFLog.Debug("URemoveMoney: remaining " + AmountToRemove + " " + key + " is below the lowest denomination and was not removed");
 		}
 		this.UpdateInventoryMenu();
 		return Return;
@@ -287,6 +286,7 @@ modded class PlayerBase extends ManBase{
 					if (ItemType == RemoveItemType){
 						//UCurrentQuantity is magazine-aware (ammo piles count rounds) to match the USetQuantity write below
 						int CurQuantity = UCurrentQuantity(item);
+						if (CurQuantity <= 0) continue; // an empty canteen/magazine/stack contributes nothing to Amount; the else-branch below used to delete it anyway
 						int AmountRemoved = 0;
 						if (AmountToRemove < CurQuantity){
 							AmountRemoved = AmountToRemove;
@@ -394,6 +394,7 @@ modded class PlayerBase extends ManBase{
 					if (ItemType == MoneyType && UCanAcceptCurrency(key, item)){
 						//UCurrentQuantity is magazine-aware (ammo piles count rounds) to match the USetQuantity write below
 						int CurQuantity = UCurrentQuantity(item);
+						if (CurQuantity <= 0) continue; // an empty canteen/magazine/stack contributes nothing to Amount; the else-branch below used to delete it anyway
 						int AmountRemoved = 0;
 						if (AmountToRemove < CurQuantity){
 							AmountRemoved = MoneyValue.Value() * AmountToRemove;

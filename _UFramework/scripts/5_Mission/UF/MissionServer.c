@@ -21,7 +21,7 @@ modded class MissionServer extends MissionBase
 	void MissionServer()
 	{
 		UF();
-		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call(this.UFrameworkReady);
+		g_Game.GetCallQueue(CALL_CATEGORY_SYSTEM).Call(this.UFrameworkReadyTokenReceived); // sets m_UF_Initialized so UFIsInitialized() is true on the server too
 	}
 	
 	/**
@@ -130,17 +130,18 @@ modded class MissionServer extends MissionBase
 	 * @note Removes player from retry tracking map
 	 * @note Forces token refresh on reconnect
 	 */
-	override void InvokeOnDisconnect(PlayerBase player)
+	override void PlayerDisconnected(PlayerBase player, PlayerIdentity identity, string uid)
 	{
-		super.InvokeOnDisconnect(player);
-		
-		// Clear cached auth token on disconnect to ensure fresh token on next connection
-		// This is especially important for MapLink transfers between servers
-		if (player && player.GetIdentity()){
-			string guid = player.GetIdentity().GetId();
-			UFLog.Debug("Player disconnected: " + guid + ", clearing cached auth token");
-			UF().ClearPlayerAuth(guid);
-			m_AuthRetryCount.Remove(guid);
+		super.PlayerDisconnected(player, identity, uid);
+
+		// Clear the cached auth token so the next connection (MapLink hop included) gets a fresh one.
+		// Keyed on uid: vanilla documents that the identity can already be deleted here, and
+		// InvokeOnDisconnect is skipped entirely once the player object is gone - so the old
+		// player.GetIdentity() path never evicted anything on a normal logout.
+		if (uid != ""){
+			UFLog.Debug("Player disconnected: " + uid + ", clearing cached auth token");
+			UF().ClearPlayerAuth(uid);
+			m_AuthRetryCount.Remove(uid);
 		}
 	}
 	

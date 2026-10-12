@@ -46,7 +46,7 @@
  *   - string name: The updated channel name.
  *
  * Constructor:
- *   - UChannelOptions(string Reason, string Name, string Topic = ""):
+ *   - UChannelUpdateOptions(string Reason = "", string Name = "", string Topic = ""):
  *       Initializes update options with a reason, a new name, and an optional topic.
  */
 
@@ -145,9 +145,11 @@ class UUpdateChannelObject extends UFObject_Base{
 class UChannelUpdateOptions extends UChannelOptions {
 	string name;
 	
-	void UChannelOptions(string Reason, string Name, string Topic = ""){
+	// Was declared as `UChannelOptions(...)` - a plain method, not a constructor - so the
+	// arguments were never applied. Defaults keep `new UChannelUpdateOptions()` (docs) working.
+	void UChannelUpdateOptions(string Reason = "", string Name = "", string Topic = ""){
 		name = Name;
-		reason =  Reason;
+		if (Reason != "") reason = Reason;
 		topic = Topic;
 	}
 	
@@ -158,6 +160,8 @@ class UChannelCreateOptions extends UChannelOptions{
 
 	void UChannelCreateOptions(string Reason, string Type = "text", string Topic = ""){
 		type = Type;
+		if (Reason != "") reason = Reason; // Reason/Topic were silently dropped before
+		topic = Topic;
 	}
 	
 }
@@ -235,5 +239,8 @@ class UChannelPermissions extends Managed{
 		id = Id;
 		allow = Allow;
 		deny = Deny;
+		// AddPerm(id, perm, false) after an allow-only insert used to Insert into a NULL deny list (and vice versa)
+		if (!allow) allow = new TStringArray;
+		if (!deny) deny = new TStringArray;
 	}
 }

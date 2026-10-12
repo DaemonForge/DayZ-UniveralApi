@@ -86,7 +86,7 @@ class UFCallback<Class T> extends UFCallbackBase {
 			Param4<int, int, string, T> p = new Param4<int, int, string, T>(cid, errorCode, OID, null);
 			UFLog.Debug("" + GetInstance());
 			UFLog.Debug("" + this);
-			if (g_Game.GameScript.CallFunctionParams(GetInstance(), Function, null, p) == -1){
+			if (!g_Game.GameScript.CallFunctionParams(GetInstance(), Function, null, p)){ // returns bool; the old == -1 never fired
 				UFLog.Err("[UFCallback] OnError dispatch FAILED cid=" + cid + " - function '" + Function + "' not found or signature mismatch on target instance");
 			}
 		} else {
@@ -128,7 +128,7 @@ class UFCallback<Class T> extends UFCallbackBase {
 							break;
 					}
 				}
-				if (g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, rstatus, OID, obj)) == -1){
+				if (!g_Game.GameScript.CallFunctionParams(GetInstance(), Function, NULL, new Param4<int, int, string, T>(cid, rstatus, OID, obj))){
 					UFLog.Err("[UFCallback] Dispatch FAILED cid=" + cid + " - function '" + Function + "' not found or signature mismatch on target instance");
 				}
 			} else {
@@ -266,14 +266,40 @@ class UJSONCallback extends UFCallbackBase {
 
 
 /**
- * UFCallbackBase
- * Base class for all Universal Framework callbacks.
+* UFWeakRef
+* Weak handle to a callback target that cannot dangle for Managed targets.
+* The engine only auto-nulls weak pointers whose DECLARED type derives from Managed; a plain
+* `Class`-typed pointer to a freed Managed object keeps pointing at freed memory, so a target
+* (widget handler, entity, DB handler...) that died while a REST call was in flight was
+* dispatched into after free. Non-Managed targets (Mission*, PluginBase, plain classes) have no
+* engine tracking and still dangle - those owners must cancel their calls before they are freed.
+*/
+class UFWeakRef : Managed {
+    protected Managed m_Managed; // engine nulls this when the target dies
+    protected Class m_Raw;       // non-Managed target only; nothing in script can null this
+
+    void UFWeakRef(Class target){
+        if (!Class.CastTo(m_Managed, target)){
+            m_Raw = target;
+        }
+    }
+
+    Class Get(){
+        if (m_Managed) return m_Managed;
+        return m_Raw;
+    }
+}
+
+/**
+* UFCallbackBase
+* Base class for all Universal Framework callbacks.
  * Stores callback instance, function name, and optional object ID (OID).
  * All template callbacks inherit from this class.
  */
 class UFCallbackBase extends Managed{
 
-	protected Class Instance;
+	protected Class Instance; // kept for subclasses that read it directly; it can dangle - use GetInstance()
+	protected autoptr UFWeakRef m_Target;
 	protected string Function;
 	protected string OID;
 
@@ -294,6 +320,7 @@ class UFCallbackBase extends Managed{
 	 * @return Class The instance that will receive the callback
 	 */
 	protected Class GetInstance(){
+		if (m_Target) return m_Target.Get();
 		return Instance;
 	}
 	
@@ -305,6 +332,7 @@ class UFCallbackBase extends Managed{
 	 */
 	void UFCallbackBase(Class instance, string function, string oid = ""){
 		Class.CastTo(Instance, instance);
+		m_Target = new UFWeakRef(instance);
 		Function = function;
 		OID = oid;
 	}
@@ -357,6 +385,7 @@ class UFCallbackBase extends Managed{
 class UNestedCallBack : UFRestCallBackBase
 {
 	protected autoptr UFCallbackBase m_CB;
+	protected bool m_Done = false; // set on the first terminal event; also covers a NULL nested callback
 
 	
 	/**
@@ -382,9 +411,10 @@ class UNestedCallBack : UFRestCallBackBase
 	 * @param errorCode The REST error code
 	 */
 	override void OnError(int errorCode) {
-		if (!m_CB){
+		if (m_Done){
 			return; //terminal event already handled for this request (engine double-fire)
 		}
+		m_Done = true; // a NULL nested callback (Update/Transaction given no cb) used to return here and never clear the registry entry
 		UFLog.Debug("[UNestedCallBack] OnError - CID: " + m_UFid + ", ErrorCode: " + errorCode);
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnError " + UF().ErrorToString(errorCode));
@@ -394,10 +424,10 @@ class UNestedCallBack : UFRestCallBackBase
 		}
 		int rstatus = UF_SERVERERROR;
 		if (errorCode == ERestResultState.EREST_ERROR_CLIENTERROR){
-			rstatus = UF_CLIENTERROR;
+			rstatus = UF_CLIENTERROR; // every 4xx lands here, not only 401 - no renewal (GetAuthToken renews expired/expiring tokens)
 		}
 		UFLog.Debug("[UNestedCallBack] Forwarding OnError to callback, status: " + rstatus);
-		GetCB().OnError(rstatus, m_UFid);
+		if (m_CB) GetCB().OnError(rstatus, m_UFid);
 		m_CB = NULL;
 		super.OnError(errorCode);
 	};
@@ -407,9 +437,10 @@ class UNestedCallBack : UFRestCallBackBase
 	 * Forwards UF_TIMEOUT status to nested callback
 	 */
 	override void OnTimeout() {
-		if (!m_CB){
+		if (m_Done){
 			return; //terminal event already handled for this request (engine double-fire)
 		}
+		m_Done = true; // a NULL nested callback (Update/Transaction given no cb) used to return here and never clear the registry entry
 		UFLog.Debug("[UNestedCallBack] OnTimeout - CID: " + m_UFid);
 		if (UF().IsCallCanceled(m_UFid)){
 			UFLog.Debug("Call " + m_UFid + " not called as it was requested to be canceled - OnTimeout");
@@ -419,7 +450,7 @@ class UNestedCallBack : UFRestCallBackBase
 		}
 		
 		UFLog.Debug("[UNestedCallBack] Forwarding OnTimeout to callback");
-		GetCB().OnError(UF_TIMEOUT, m_UFid);
+		if (m_CB) GetCB().OnError(UF_TIMEOUT, m_UFid);
 		m_CB = NULL;
 		super.OnTimeout();
 	};
@@ -431,9 +462,10 @@ class UNestedCallBack : UFRestCallBackBase
 	 * @param dataSize Size of the response data
 	 */
 	override void OnSuccess(string data, int dataSize) {
-		if (!m_CB){
+		if (m_Done){
 			return; //terminal event already handled for this request (engine double-fire)
 		}
+		m_Done = true; // a NULL nested callback (Update/Transaction given no cb) used to return here and never clear the registry entry
 		if (UF().IsCallCanceled(m_UFid)){
 			//Info not Debug: a canceled-and-dropped response is invisible at DebugLevel INFO otherwise,
 			//making "response arrived but was canceled" indistinguishable from "response never arrived"
@@ -447,7 +479,7 @@ class UNestedCallBack : UFRestCallBackBase
 			//and it still surfaces to the caller as status 204 - promoting it would bill every
 			//consumer an extra Logger POST per empty load for no added signal
 			UFLog.Debug("[UNestedCallBack] Empty data for cid=" + m_UFid + ", forwarding as UF_EMPTY");
-			GetCB().OnError(UF_EMPTY, m_UFid);
+			if (m_CB) GetCB().OnError(UF_EMPTY, m_UFid);
 			m_CB = NULL;
 			super.OnSuccess(data, dataSize);
 			return;
@@ -456,7 +488,7 @@ class UNestedCallBack : UFRestCallBackBase
 			//Guarded: the substring+concat would otherwise be built on every successful REST response
 			UFLog.Debug("[UNestedCallBack] Forwarding OnSuccess to callback, data: " + data.Substring(0, Math.Min(200, data.Length())));
 		}
-		GetCB().OnSuccess(data, m_UFid);
+		if (m_CB) GetCB().OnSuccess(data, m_UFid);
 		m_CB = NULL;
 		super.OnSuccess(data, dataSize);
 	};

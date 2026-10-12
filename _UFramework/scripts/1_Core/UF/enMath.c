@@ -81,10 +81,16 @@ modded class Math
 	 * @note Falls back to vanilla RandomInt() if pool empty
 	 * @note For ranges > 10000, consider QRandomFloat() for better distribution
 	 */
+	// Vanilla fallback that is inclusive of max like the pool path. RandomIntInclusive does max + 1, which wraps for the default bound.
+	static int QRandomFallback(int min, int max){
+		if (max == int.MAX) return RandomInt(min, max);
+		return RandomIntInclusive(min, max);
+	}
+
 	static int QRandomInt(int min = 0, int max = int.MAX){
 		if (QRandomRemaining() <= 0){
 			//Error2("[UF] QRandomInt", "Q RANDOM OUT OF NUMBERS USING VANILLA RANDOM");
-			return RandomInt(min, max);
+			return QRandomFallback(min, max);
 		}
 		if (min == max){
 			return min;
@@ -94,12 +100,14 @@ modded class Math
 			max = min;
 			min = tmp;
 		}
-		int number = Math.AbsInt(GetAndRemoveNumber());
+		int number = GetAndRemoveNumber();
+		if (number < 0) number = -(number + 1); // AbsInt(int.MIN) stays negative (two's complement); -(MIN + 1) == int.MAX
 		if (min == 0 && max == int.MAX){
 			return number;
 		}
-		
+
 		int diff = max - min;
+		if (diff < 0) return QRandomFallback(min, max); // ponytail: range wider than int.MAX overflowed; let the vanilla RNG handle it
 		int randomNum = number % (diff + 1);
 		
 		return min + randomNum;

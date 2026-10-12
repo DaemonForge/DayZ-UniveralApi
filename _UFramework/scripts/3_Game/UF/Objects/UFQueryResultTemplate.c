@@ -78,6 +78,7 @@ class UDBQueryResult<Class T> : StatusObject {
 	 * @return The count of results in the Results array
 	 */
 	int Count(){
+		if (!Results) return 0; // a Results-less (empty/error) response must not crash the caller
 		return Results.Count();
 	}
 }

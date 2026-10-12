@@ -46,7 +46,12 @@ class UFLog extends ULoggerBase {
 	}
 
 	override static void Err(string text){
-		Error2("[" + getLogID() + "] Error", text);
+		// Was Error2(), which raises a Virtual Machine Exception (full script stack dumped to
+		// RPT + script.log + crash log, with symbol resolution on DIAG builds) on EVERY error.
+		// A failed REST call is recoverable, not fatal: when the web API 400s, every mod's
+		// retry loop funnels through here and the VM exceptions - not the log volume - stall
+		// the main thread. See objectcallback.c LogCallbackError. Same reasoning as
+		// JsonHandler.FromString. DoLog already writes [ERROR] to the log file.
 		GetInstance().DoLog(text, LOG_ERROR);
 	}
 

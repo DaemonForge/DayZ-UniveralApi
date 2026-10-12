@@ -463,6 +463,16 @@ class UUtilBase extends Managed
 	protected static void AddEmojiMapping(string emoji, string ascii)
 	{
 		s_EmojiToASCII.Set(emoji, ascii);
+		// Longest-prefix first: the replacement loops walk s_KnownEmojis in order, so a base emoji
+		// listed before its U+FE0F variant would eat the variant's prefix and leave a stray selector.
+		for (int i = 0; i < s_KnownEmojis.Count(); i++)
+		{
+			if (emoji.Length() > s_KnownEmojis[i].Length() && emoji.IndexOf(s_KnownEmojis[i]) == 0)
+			{
+				s_KnownEmojis.InsertAt(emoji, i);
+				return;
+			}
+		}
 		s_KnownEmojis.Insert(emoji);
 	}
 	

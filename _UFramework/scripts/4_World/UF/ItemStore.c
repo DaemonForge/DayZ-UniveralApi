@@ -63,7 +63,7 @@ modded class UEntityStore extends UFObject_Base {
 					// only direct cargo/attachments are stored here, grandchildren are captured by
 					// the recursive UEntityStore(child_item) constructor. Skip (don't break) on the
 					// container itself (element 0) and on non-direct children.
-					if (child_item && child_item != item && ( item.GetInventory().HasEntityInCargo(child_item) || item.GetInventory().HasAttachment(child_item) ) ){
+					if (child_item && child_item != item && ( item.GetInventory().HasEntityInCargo(child_item) || item.GetInventory().HasAttachment(child_item) || UFIsInHandsOf(item, child_item) ) ){ // hands item is neither cargo nor attachment
 						UEntityStore crg_itemstore = new UEntityStore(child_item);
 						m_Cargo.Insert(crg_itemstore);
 					}
@@ -178,18 +178,25 @@ modded class UEntityStore extends UFObject_Base {
 	 * @note Restores quickbar slot if m_QuickBarSlot >= 0
 	 * @note Recursively creates all cargo items from m_Cargo array
 	 */
+	// True when `child` is the item in `owner`'s hands (owner being a player).
+	static bool UFIsInHandsOf(EntityAI owner, EntityAI child){
+		PlayerBase p = PlayerBase.Cast(owner);
+		return p && p.GetHumanInventory() && p.GetHumanInventory().GetEntityInHands() == child;
+	}
+
 	override EntityAI Create(EntityAI parent = NULL, bool RestoreOrginalLocation = true){
 		EntityAI item;
 		if (parent == NULL){
 			item = EntityAI.Cast(g_Game.CreateObject(m_Type, "0 0 0"));
-		} else if (m_Slot == -1) {
-			item = EntityAI.Cast(parent.GetInventory().CreateEntityInCargoEx(m_Type, m_Idx, m_Row, m_Col, m_Flip));
-
 		} else if (m_IsInHands){
+			// Checked before m_Slot: a hands item also has slot -1, so the cargo branch used to win
+			// (CreateEntityInCargoEx on the player failed) and the item fell to the ground.
 			PlayerBase player = PlayerBase.Cast(parent.GetHierarchyRootPlayer());
 			if ( player ) {
-			 	item = EntityAI.Cast(player.GetHumanInventory().CreateInHands(m_Type));
-			}		
+				item = EntityAI.Cast(player.GetHumanInventory().CreateInHands(m_Type));
+			}
+		} else if (m_Slot == -1) {
+			item = EntityAI.Cast(parent.GetInventory().CreateEntityInCargoEx(m_Type, m_Idx, m_Row, m_Col, m_Flip));
 		} else {
 			item = EntityAI.Cast(parent.GetInventory().CreateAttachmentEx(m_Type, m_Slot));
 		}

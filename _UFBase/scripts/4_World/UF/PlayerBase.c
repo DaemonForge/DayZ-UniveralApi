@@ -28,11 +28,12 @@ modded class PlayerBase extends ManBase {
 	 * @param amount Number of items to create (for stackables, total quantity)
 	 * @return Number of items that could NOT be created (0 = all created successfully)
 	 * 
-	 * @usage Smart Stacking:
-	 * // Player has 1 apple with 50/100 quantity
-	 * int leftover = player.UCreateItemInInventory("Apple", 75);
-	 * // Result: Fills first apple to 100, creates new apple with 25
+	 * @usage Smart Stacking (splittable items only - Nail, Rag, ammo piles...):
+	 * // Player has 1 Nail stack with 50/99 quantity
+	 * int leftover = player.UCreateItemInInventory("Nail", 75);
+	 * // Result: Fills the stack to 99, creates a new stack with 26
 	 * // leftover = 0 (all 75 were added)
+	 * // Non-splittable quantity items (Apple, Canteen) always get a fresh item, like vanilla CanBeCombined.
 	 * 
 	 * @usage Overflow Handling:
 	 * int failed = player.UCreateItemInInventory("AK74", 5);
@@ -67,19 +68,19 @@ modded class PlayerBase extends ManBase {
 				Class.CastTo(item, itemsArray.Get(i));
 				string itemPlayerType = "";
 				if (item){
-					if (item.IsRuined()){
+					if (item.IsRuined() || item.IsSetForDeletion()){ // a stack URemoveMoney just deleted still enumerates until the engine frees it
 						continue;
 					}
 					itemPlayerType = item.GetType();
 					itemPlayerType.ToLower();
-					if (itemTypeLower == itemPlayerType && !item.IsFullQuantity() && !item.IsMagazine()){
+					if (itemTypeLower == itemPlayerType && !item.IsFullQuantity() && !item.IsMagazine() && item.IsSplitable()){ // vanilla CanBeCombined: a canteen of gasoline must not be 'topped up' with water
 						currentAmount = item.UAddQuantity(currentAmount);
 					}
 				}
 
 				Class.CastTo(ammoItem, itemsArray.Get(i));
 				if (ammoItem){
-					if (ammoItem.IsRuined()){	
+					if (ammoItem.IsRuined() || ammoItem.IsSetForDeletion()){	
 						continue;
 					}
 					itemPlayerType = ammoItem.GetType();
@@ -146,28 +147,24 @@ modded class PlayerBase extends ManBase {
 	void UCreateItemGround(string Type, int Amount = 1){
 		int AmountToSpawn = Amount;
 		bool HasQuantity = ((UMaxQuantity(Type) > 0) || UHasQuantity(Type));
-		int MaxQuanity = UMaxQuantity(Type);
-		int StacksRequired = AmountToSpawn;
-		if (MaxQuanity != 0){
-			StacksRequired = Math.Ceil( AmountToSpawn /  MaxQuanity);
-		}
-		for (int i = 0; i <= StacksRequired; i++){
-			if (AmountToSpawn > 0){
-				Object newObj = g_Game.CreateObjectEx(Type, GetPosition(), ECE_PLACE_ON_SURFACE);
-				if (!newObj){
-					break; //spawn failed, don't keep trying
+		// Loop on progress, not on a stack count derived from varQuantityMax: a splittable stack only
+		// holds varStackMax (Nail 99 of 999), so the old bound left most of the amount unspawned.
+		// Every pass consumes at least 1 or breaks, so this terminates.
+		while (AmountToSpawn > 0){
+			Object newObj = g_Game.CreateObjectEx(Type, GetPosition(), ECE_PLACE_ON_SURFACE);
+			if (!newObj){
+				break; //spawn failed, don't keep trying
+			}
+			//Cast failure does NOT mean spawn failure - weapons and other non-ItemBase entities still spawn
+			ItemBase newItem = ItemBase.Cast(newObj);
+			if (newItem && HasQuantity){
+				int beforeSpawn = AmountToSpawn;
+				AmountToSpawn = newItem.USetQuantity(AmountToSpawn);
+				if (AmountToSpawn >= beforeSpawn){
+					AmountToSpawn--; //item holds no quantity (zero max) - count it as one so the loop terminates
 				}
-				//Cast failure does NOT mean spawn failure - weapons and other non-ItemBase entities still spawn
-				ItemBase newItem = ItemBase.Cast(newObj);
-				if (newItem && HasQuantity){
-					int beforeSpawn = AmountToSpawn;
-					AmountToSpawn = newItem.USetQuantity(AmountToSpawn);
-					if (AmountToSpawn >= beforeSpawn){
-						AmountToSpawn--; //item holds no quantity (zero max) - count it as one so the loop terminates
-					}
-				} else {
-					AmountToSpawn--; //one non-stackable (or non-ItemBase) item spawned
-				}
+			} else {
+				AmountToSpawn--; //one non-stackable (or non-ItemBase) item spawned
 			}
 		}
 	}
@@ -186,7 +183,8 @@ modded class PlayerBase extends ManBase {
 		ItemBase moneyItem = ItemBase.Cast(money);
 		if (!moneyItem){
 			return false;
-		}	
+		}
+		if (moneyItem.IsSetForDeletion()) return 0; // deletion is deferred - a doomed stack holds nothing (every reader and remover routes through here)
 		if (UMaxQuantity(moneyItem.GetType()) == 0){
 			return 1;
 		}
