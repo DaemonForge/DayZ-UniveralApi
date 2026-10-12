@@ -45,7 +45,7 @@
           </div>
           <div class="stat">
             <span class="stat-label">Extract Model:</span>
-            <span id="extractModel" class="stat-value">gpt-5-mini</span>
+            <span id="extractModel" class="stat-value">default</span>
           </div>
         </div>
 
@@ -125,9 +125,9 @@
         <div class="form-group" id="extractModelGroup" style="display: none;">
           <label for="newKBExtractModel">Extract Model</label>
           <select id="newKBExtractModel">
-            <option value="gpt-5-mini" selected>gpt-5-mini</option>
+            <option value="" selected>Service default</option>
           </select>
-          <small>Model used for extracting shorter answers.</small>
+          <small>Model used for extracting shorter answers. Service default = gpt-5-mini on OpenAI, the configured DefaultModel on a compatible provider.</small>
         </div>
       </div>
       <div class="modal-footer">
@@ -162,7 +162,7 @@
         <div class="form-group" id="editExtractModelGroup" style="display: none;">
           <label for="editKBExtractModel">Extract Model</label>
           <select id="editKBExtractModel">
-            <option value="gpt-5-mini" selected>gpt-5-mini</option>
+            <option value="" selected>Service default</option>
           </select>
         </div>
       </div>
@@ -183,8 +183,8 @@
       <div class="modal-body">
         <div class="form-group">
           <label for="uploadFile">Select File</label>
-          <input type="file" id="uploadFile" accept=".txt,.md,.xml,.json,.pdf,.doc,.docx">
-          <small>Supported formats: .txt, .md, .xml, .json, .pdf, .doc, .docx</small>
+          <input type="file" id="uploadFile" accept=".txt,.md,.xml,.json,.pdf,.docx">
+          <small>Supported formats: .txt, .md, .xml, .json, .pdf, .docx (legacy .doc: save as .docx first)</small>
         </div>
         <div class="form-group">
           <label for="uploadDocName">Document Name (optional)</label>

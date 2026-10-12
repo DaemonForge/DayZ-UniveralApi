@@ -1,103 +1,84 @@
 /*
   models/tts.js
 
-  This module uses the native mongodb driver (without Mongoose) to manage our tts job store.
-  It follows the provided example pattern:
-    - getCollections() connects to the database and returns the collection.
-    - createJob() accepts key details (mod, voiceId, message, instructions, staticLevel, visualMode),
-      computes a SHA512 hash of (message+instructions) for privacy, and inserts a minimal job document.
+  TTS job store on the shared MongoDB pool (models/db.js getDb()).
+    - createJob() inserts a minimal job document (the message itself is only stored hashed).
     - updateJob() and getJob() update and retrieve only key fields.
-  
-  Each function ensures the MongoDB client is closed after use.
-  
-  Make sure config.js exports:
-    - MongoUrl, e.g., "mongodb://localhost:27017"
-    - MongoDbName, e.g., "YourDatabase"
+    - Jobs expire after 24 h through the TTL index on ttsJobs {createdAt:1} that
+      utils.EnsureIndexes creates at boot (the mod downloads within seconds of Success,
+      and the base64 MP4 in each finished job is the bulk of the collection).
 */
 
-const { MongoClient, ObjectId } = require('mongodb');
+const { ObjectId } = require('mongodb');
 const crypto = require('crypto');
+const { getDb } = require('./db');
 const { createLogger } = require('../utils');
 const logger = createLogger(global.logger, 'db.TTS');
 
-/**
- * Connects to the database and returns the audioJobs collection.
- * @returns {Promise<{ client: MongoClient, audioJobs: Collection }>}
- */
-async function getCollections() {
-  const client = new MongoClient(global.config.DBServer);
-  await client.connect();
-  const db = client.db(global.config.DB);
-  return { client, audioJobs: db.collection("ttsJobs") };
+// Processing is in-process and fire-and-forget: a restart or a hung ffmpeg leaves the job
+// Pending forever and the documented poll loop never ends. Report such jobs as Error.
+const PENDING_STALE_MS = 10 * 60 * 1000; // above the worst legitimate job (OpenAI call + three 120 s ffmpeg steps)
+
+async function audioJobs() {
+  return (await getDb()).collection("ttsJobs");
 }
 
 /**
- * Creates a new audio job.
- * Accepts key details and handles building the job document, computing a SHA512 hash
- * of (message + instructions) for privacy, then inserts the document.
- * Returns the inserted job ID.
- * @param {string} voiceId - The voice identifier.
- * @param {string} message - The text to convert to speech.
- * @param {string} instructions - Additional instructions for TTS.
- * @param {number} staticLevel - Float between 0.0 and 1.0 controlling static intensity.
- * @param {string} visualMode - One of "line", "bars", "spectrogram", "cqt", or "none".
- * @returns {Promise<string>} - The inserted job ID.
+ * Creates a new audio job and returns its ID.
+ * @param {string} voiceId
+ * @param {string} message
+ * @param {string} instructions
+ * @param {number} staticLevel - 0.0 .. 1.0
+ * @param {string} visualMode - "line" or "none"
+ * @returns {Promise<string>}
  */
 async function createJob(voiceId, message, instructions, staticLevel, visualMode) {
-  const { client, audioJobs } = await getCollections();
+  const collection = await audioJobs();
+  const _id = new ObjectId();
+  const jobData = {
+    _id,
+    jobId: _id.toString(),
+    voiceId,
+    messageHash: crypto.createHash('sha512').update(voiceId + message + instructions).digest('hex'), // stored hashed for privacy
+    staticLevel,
+    visualMode,
+    status: 'Pending',
+    createdAt: new Date()
+  };
   try {
-    const messageHash = crypto.createHash('sha512').update(voiceId + message + instructions).digest('hex');
-    const jobData = {
-      voiceId,
-      messageHash, // stored hashed for privacy
-      staticLevel,
-      visualMode,
-      status: 'Pending',
-      createdAt: new Date()
-    };
-    logger.info("Creating audio job", { jobData });
-    const result = await audioJobs.insertOne(jobData);
-    const jobId = result.insertedId.toString();
-    await audioJobs.updateOne({ _id: result.insertedId }, { $set: { jobId } });
-    logger.info("Audio job created", { jobId });
-    return jobId;
+    await collection.insertOne(jobData);
+    logger.info("Audio job created", { jobId: jobData.jobId });
+    return jobData.jobId;
   } catch (error) {
     logger.error("Error creating audio job", { error: error.message });
     throw error;
-  } finally {
-    await client.close();
   }
 }
 
 /**
  * Updates an existing audio job.
- * @param {string} jobId - The job ID.
- * @param {object} updateObj - The update object.
- * @returns {Promise<void>}
+ * @param {string} jobId
+ * @param {object} updateObj
  */
 async function updateJob(jobId, updateObj) {
-  const { client, audioJobs } = await getCollections();
-  try {
-    await audioJobs.updateOne({ _id: new ObjectId(jobId) }, { $set: updateObj });
-  } finally {
-    await client.close();
-  }
+  const collection = await audioJobs();
+  await collection.updateOne({ _id: new ObjectId(jobId) }, { $set: updateObj });
 }
 
 /**
- * Retrieves key details of an audio job by its ID.
- * Returns an object with key fields: jobId, status, file, error, and createdAt.
- * @param {string} jobId - The job ID.
+ * Retrieves key details of an audio job by its ID: jobId, status, file, error, createdAt.
+ * A job still Pending after PENDING_STALE_MS is reported as Error (see above).
+ * @param {string} jobId
  * @returns {Promise<object|null>}
  */
 async function getJob(jobId) {
-  const { client, audioJobs } = await getCollections();
-  try {
-    const projection = { jobId: 1, status: 1, file: 1, error: 1, createdAt: 1 };
-    return await audioJobs.findOne({ _id: new ObjectId(jobId) }, { projection });
-  } finally {
-    await client.close();
+  const collection = await audioJobs();
+  const projection = { jobId: 1, status: 1, file: 1, error: 1, createdAt: 1 };
+  const job = await collection.findOne({ _id: new ObjectId(jobId) }, { projection });
+  if (job && job.status === 'Pending' && job.createdAt && Date.now() - job.createdAt.getTime() > PENDING_STALE_MS) {
+    return { ...job, status: 'Error', error: 'Job did not finish (service restarted or encoder hung)' };
   }
+  return job;
 }
 
-module.exports = { createJob, updateJob, getJob };
+module.exports = { createJob, updateJob, getJob, PENDING_STALE_MS };

@@ -4,8 +4,8 @@ const router = express.Router();
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const { spawn } = require('child_process');
+const RateLimit = require('express-rate-limit');
 const { createClient } = require('../aiClient');
 const AudioModel = require('../models/tts');
 const { createLogger, ensureDirExsist, GenerateLimiter } = require('../utils');
@@ -18,6 +18,39 @@ const logger = createLogger(global.logger, 'TTS');
 // one shared IP, starving legitimate polling.
 const ttsGenerateLimiter = GenerateLimiter(global.config.RequestLimitTTS || 15, 10);
 
+// Second gate for player tokens, keyed on the player GUID (the IP limiter above is
+// shared by everyone behind one NAT and is generous enough for a server's NPC
+// traffic). Runs after auth so req.GUID / req.isServer are set; server keys skip it.
+// ponytail: fixed 10/min; make it a config key if a legit player-driven mod needs more.
+const PLAYER_GENERATE_PER_MINUTE = 10;
+const ttsPlayerLimiter = RateLimit({
+  windowMs: 60 * 1000,
+  limit: PLAYER_GENERATE_PER_MINUTE,
+  keyGenerator: (req) => req.GUID,
+  skip: (req) => req.isServer || !req.GUID,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: '{ "Status": "Error", "Error": "RateLimited" }'
+});
+
+// Every character is billed to the operator; the mod's own UTTSPersonality strings are
+// all under 200 characters and NPC lines are short. OpenAI's hard limit is 4096.
+const MAX_MESSAGE_CHARS = 2000;
+const MAX_INSTRUCTION_CHARS = 1000;
+
+// Cache of OpenAI speech clips (<hash>.mp3, a few KB per second) and the shared temp dir
+// are swept on a timer: the cache only helps exact repeats, so unique AI dialogue would
+// otherwise grow it forever. Legacy std_<hash>.wav entries (PCM, ~176 KB/s) are no longer
+// read and are removed outright.
+// ponytail: age-only bound (7 days x request rate); add a byte cap if an operator needs one.
+const TTS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+// A kill timer on every ffmpeg spawn: a hung encoder otherwise keeps its job Pending
+// forever. veryslow x264 on a long clip needs headroom, hence 2 minutes.
+const FFMPEG_TIMEOUT_MS = 120 * 1000;
+
 // Conditionally load Electron app module (only available in Electron environment)
 let electronApp = null;
 try {
@@ -26,6 +59,26 @@ try {
   }
 } catch (e) {
   // Not running in Electron environment
+}
+
+// Copies a shipped binary into SAVEPATH/bin (the service's own data directory, not the
+// shared system temp dir where any local user could plant a file under the expected name)
+// and returns the staged path. Always re-copied at boot, via temp + rename so a worker that
+// is already executing the previous copy is not disturbed. Same helper as controllers/images.js.
+function stageBinary(sourcePath, name) {
+  const target = path.join(ensureDirExsist('bin'), name);
+  const tmp = `${target}.${process.pid}.tmp`;
+  try {
+    fs.copyFileSync(sourcePath, tmp);
+    fs.chmodSync(tmp, 0o755);
+    fs.renameSync(tmp, target);
+    return target;
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    if (fs.existsSync(target)) return target; // our earlier copy, busy in another worker
+    logger.warn(`Could not stage ${name}: ${e.message}`);
+    return sourcePath;
+  }
 }
 
 // ================================================================
@@ -63,37 +116,19 @@ function getFfmpegPath() {
         logger.debug('System FFmpeg not found in PATH, checking bundled binary');
       }
       
-      // Check for bundled binary in bin folder
+      // Check for bundled binary in bin folder (staged as an executable copy)
       const bundledPath = path.join(path.dirname(process.execPath), 'bin', binaryName);
       if (fs.existsSync(bundledPath)) {
-        // Copy to temp and make executable if needed
-        const tempDir = os.tmpdir();
-        const targetPath = path.join(tempDir, `uf-${binaryName}`);
-        if (!fs.existsSync(targetPath)) {
-          fs.copyFileSync(bundledPath, targetPath);
-          try {
-            fs.chmodSync(targetPath, 0o755);
-          } catch (e) {
-            logger.warn('Failed to set ffmpeg executable permissions');
-          }
-        }
-        return targetPath;
+        return stageBinary(bundledPath, `uf-${binaryName}`);
       }
       
       // Fallback: return system path and let it fail gracefully if not found
       logger.warn('FFmpeg not found. Install with: apt install ffmpeg (Debian/Ubuntu) or dnf install ffmpeg (Fedora)');
       return 'ffmpeg';
     } else {
-      // For Windows, use the binary from ffmpeg-static.
+      // For Windows, use the binary from ffmpeg-static (staged as a copy the snapshot can run).
       const sourcePath = path.join(path.dirname(process.execPath), 'node_modules', 'ffmpeg-static', binaryName);
-      const tempDir = os.tmpdir();
-      const targetPath = path.join(tempDir, binaryName);
-
-      // If the binary hasn't been extracted yet, copy it from the source path.
-      if (!fs.existsSync(targetPath) && fs.existsSync(sourcePath)) {
-        fs.copyFileSync(sourcePath, targetPath);
-      }
-      return fs.existsSync(targetPath) ? targetPath : sourcePath;
+      return fs.existsSync(sourcePath) ? stageBinary(sourcePath, `uf-${binaryName}`) : sourcePath;
     }
   }
   // 3. In development mode, use the binary provided by the ffmpeg-static module.
@@ -134,75 +169,102 @@ if (!fs.existsSync(audioCachePath)) {
 }
 
 /**
- * Helper: getAudioSampleRate
- * Uses FFmpeg to probe the input file and extract its sample rate.
- * Returns a Promise that resolves to the sample rate as a string.
+ * Deletes regular files in dir older than maxAgeMs (or matching alsoMatch). Never throws.
+ * ponytail: synchronous readdir + stat, once an hour in every worker; fine up to a few
+ * thousand clips, switch to fs.promises if a cache ever holds tens of thousands.
  */
-function getAudioSampleRate(inputPath) {
-  return new Promise((resolve, reject) => {
-    const ffmpegProbe = spawn(ffmpegPath, ['-hide_banner', '-i', inputPath]);
-    let errorOutput = "";
-    ffmpegProbe.stderr.on('data', (data) => {
-      errorOutput += data.toString();
-    });
-    ffmpegProbe.on('close', () => {
-      // Try to match a line like: "Stream #0:1: Audio: mp3, 44100 Hz, mono, s16p, 64 kb/s"
-      const match = errorOutput.match(/Audio:.*? (\d+)\s*Hz/);
-      if (match && match[1]) {
-        resolve(match[1]);
-      } else {
-        resolve("8000"); // fallback if sample rate cannot be determined
+function sweepDir(dir, maxAgeMs, alsoMatch) {
+  if (!fs.existsSync(dir)) return;
+  let removed = 0;
+  const now = Date.now();
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      try {
+        const st = fs.statSync(file);
+        if (st.isFile() && (now - st.mtimeMs > maxAgeMs || (alsoMatch && alsoMatch.test(name)))) {
+          fs.rmSync(file, { force: true });
+          removed++;
+        }
+      } catch (e) {
+        // raced with a writer or a concurrent sweep - next pass gets it
       }
+    }
+  } catch (e) {
+    logger.warn(`Sweep of ${dir} failed`, { error: e.message });
+  }
+  if (removed > 0) logger.info(`Swept ${removed} stale file(s) from ${dir}`);
+}
+
+function sweepCaches() {
+  sweepDir(audioCachePath, TTS_CACHE_MAX_AGE_MS, /^std_[0-9a-f]+\.wav$/);
+  sweepDir(path.join(global.SAVEPATH, 'temp'), TEMP_MAX_AGE_MS);
+}
+setTimeout(sweepCaches, 15 * 1000).unref();
+setInterval(sweepCaches, SWEEP_INTERVAL_MS).unref();
+
+/**
+ * Helper: runFfmpeg
+ * Spawns ffmpeg with args and resolves { code, stderr } on exit. A hung process is
+ * killed after FFMPEG_TIMEOUT_MS and the promise rejects.
+ */
+function runFfmpeg(args, label) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath, args);
+    let stderr = "";
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error(`${label}: ffmpeg timed out after ${FFMPEG_TIMEOUT_MS} ms`));
+    }, FFMPEG_TIMEOUT_MS);
+    proc.stderr.on('data', (data) => {
+      const text = data.toString();
+      stderr += text;
+      logger.debug(`${label}: ${text.trim()}`);
     });
-    ffmpegProbe.on('error', (err) => {
-      reject(err);
-    });
+    proc.on('error', (err) => { clearTimeout(timer); reject(err); });
+    proc.on('close', (code) => { clearTimeout(timer); resolve({ code, stderr }); });
   });
 }
 
 /**
+ * Helper: getAudioSampleRate
+ * Uses FFmpeg to probe the input file and extract its sample rate.
+ * Returns a Promise that resolves to the sample rate as a string.
+ */
+async function getAudioSampleRate(inputPath) {
+  const { stderr } = await runFfmpeg(['-hide_banner', '-i', inputPath], 'probe');
+  // Try to match a line like: "Stream #0:1: Audio: mp3, 44100 Hz, mono, s16p, 64 kb/s"
+  const match = stderr.match(/Audio:.*? (\d+)\s*Hz/);
+  return (match && match[1]) ? match[1] : "8000"; // fallback if sample rate cannot be determined
+}
+
+/**
  * Helper: standardizeAudioFile
- * Re-encodes the underlying TTS-generated MP3 file into a standardized WAV file.
- * This forces a sample rate of 44100 Hz, stereo, and 16-bit PCM output.
- *
- * Using a WAV file is more forgiving and avoids misdetection issues that sometimes occur with MP3.
+ * Re-encodes the TTS-generated MP3 file into a standardized WAV file:
+ * 44100 Hz, stereo, 16-bit PCM. A WAV input is more forgiving for the MP4 encode
+ * and avoids the misdetection issues that sometimes occur with MP3.
  *
  * The outputPath should have a .wav extension.
  */
-function standardizeAudioFile(inputPath, outputPath, targetSampleRate = "44100") {
-  return new Promise((resolve, reject) => {
-    // Here we use PCM S16LE encoding in a WAV container.
-    const args = [
-      '-y',                        // Overwrite output.
-      '-fflags', '+genpts',         // Generate PTS if missing.
-      '-err_detect', 'ignore_err',  // Ignore minor errors.
-      '-analyzeduration', '100M',   // Increase analysis duration.
-      '-probesize', '100M',         // Increase probe size.
-      '-i', inputPath,             // Input file.
-      '-ar', targetSampleRate,     // Force sample rate.
-      '-ac', '2',                  // Force stereo.
-      '-c:a', 'pcm_s16le',         // Use 16-bit PCM encoding.
-      outputPath                   // Output file (WAV container).
-    ];
-    
-    const proc = spawn(ffmpegPath, args);
-    
-    proc.stderr.on('data', (data) => {
-      logger.debug(`Standardize audio output: ${data.toString().trim()}`, data.toString().trim());
-    });
-    
-    proc.on('close', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`Audio standardization failed with code ${code}`));
-      }
-    });
-    
-    proc.on('error', (err) => {
-      reject(err);
-    });
-  });
+async function standardizeAudioFile(inputPath, outputPath, targetSampleRate = "44100") {
+  const args = [
+    '-y',                        // Overwrite output.
+    '-fflags', '+genpts',         // Generate PTS if missing.
+    '-err_detect', 'ignore_err',  // Ignore minor errors.
+    '-analyzeduration', '100M',   // Increase analysis duration.
+    '-probesize', '100M',         // Increase probe size.
+    '-i', inputPath,             // Input file.
+    '-ar', targetSampleRate,     // Force sample rate.
+    '-ac', '2',                  // Force stereo.
+    '-c:a', 'pcm_s16le',         // Use 16-bit PCM encoding.
+    outputPath                   // Output file (WAV container).
+  ];
+  const { code } = await runFfmpeg(args, 'standardize');
+  if (code !== 0) {
+    const err = new Error(`Audio standardization failed with code ${code}`);
+    err.ffmpegExitCode = code; // a real decode failure (a kill-timeout rejects without one)
+    throw err;
+  }
 }
 
 /**
@@ -231,20 +293,33 @@ function normalizeVisualMode(input) {
     }
   This endpoint creates a new audio job (via AudioModel.createJob) and starts asynchronous processing.
 */
-router.post('/Generate/:VoiceID', ttsGenerateLimiter, requirePlayerOrServerAuth, async (req, res) => {
+router.post('/Generate/:VoiceID', ttsGenerateLimiter, requirePlayerOrServerAuth, ttsPlayerLimiter, async (req, res) => {
   try {
     const { VoiceID } = req.params;
+    const body = req.body || {};
 
-    const message = req.body.Message ? req.body.Message.trim() :
+    // Malformed request (the mod always sends strings) -> 400. Over-length text is an
+    // ordinary rejection -> HTTP 200 + Status envelope (a 4xx would make the mod renew its token).
+    const isStr = (v) => v == null || typeof v === 'string';
+    if (!isStr(body.Message) || !isStr(body.Instructions)) {
+      return res.status(400).json({ Status: "Error", Error: "Message and Instructions must be strings" });
+    }
+    // Server keys get OpenAI's own input limit (long NPC replies); player tokens stay at 2000.
+    const maxMessage = req.isServer ? 4096 : MAX_MESSAGE_CHARS;
+    if ((body.Message || "").length > maxMessage || (body.Instructions || "").length > MAX_INSTRUCTION_CHARS) {
+      return res.json({ Status: "Error", Error: `Message is limited to ${maxMessage} characters and Instructions to ${MAX_INSTRUCTION_CHARS}` });
+    }
+
+    const message = body.Message ? body.Message.trim() :
       `This is a generated audio with voice ${VoiceID}.`;
-    const instructions = req.body.Instructions ? req.body.Instructions.trim() : "";
+    const instructions = body.Instructions ? body.Instructions.trim() : "";
 
-    let staticLevel = parseFloat(req.body.StaticNoise);
+    let staticLevel = parseFloat(body.StaticNoise);
     if (isNaN(staticLevel) || staticLevel < 0 || staticLevel > 1) {
       staticLevel = 0.0;
     }
 
-    const visualMode = normalizeVisualMode(req.body.Visual);
+    const visualMode = normalizeVisualMode(typeof body.Visual === 'string' ? body.Visual : "");
 
     // Create a new job in MongoDB.
     const jobId = await AudioModel.createJob(VoiceID, message, instructions, staticLevel, visualMode);
@@ -297,61 +372,94 @@ router.post('/Download/:TTSId', requirePlayerOrServerAuth, async (req, res) => {
   }
 });
 
+// hash -> Promise settling when <hash>.mp3 is in the cache. Concurrent jobs for the same
+// text (an NPC greeting triggered by two players) await one OpenAI call instead of
+// each paying for it and racing on the same file.
+// ponytail: per-process; cluster workers can still double-bill on a simultaneous miss.
+const inflightSpeech = new Map();
+
+/**
+ * Calls OpenAI TTS and places the clip at mp3Path. Written to a private temp name and
+ * renamed into place, so the cache never holds a partially written file.
+ */
+async function fetchSpeech(voiceId, message, instructions, mp3Path) {
+  const openai = createClient();
+  const mp3Response = await openai.audio.speech.create({
+    model: "gpt-4o-mini-tts",
+    voice: voiceId,
+    input: message,
+    instructions: instructions,
+  });
+  const buffer = Buffer.from(await mp3Response.arrayBuffer());
+  const tmpPath = `${mp3Path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, buffer);
+    try {
+      fs.renameSync(tmpPath, mp3Path);
+    } catch (err) {
+      // Another worker won the rename and may have the file open: its copy is good.
+      if (!fs.existsSync(mp3Path)) throw err;
+    }
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+async function ensureCachedSpeech(hash, voiceId, message, instructions, mp3Path) {
+  if (fs.existsSync(mp3Path)) {
+    logger.info("Using cached File.", { hash });
+    try { const now = new Date(); fs.utimesSync(mp3Path, now, now); } catch (_) { /* the age sweep is mtime-based: keep hot lines */ }
+    return;
+  }
+  let pending = inflightSpeech.get(hash);
+  if (!pending) {
+    logger.info("Audio File not found in cache. Calling OpenAI TTS API.", { hash });
+    pending = fetchSpeech(voiceId, message, instructions, mp3Path).finally(() => inflightSpeech.delete(hash));
+    inflightSpeech.set(hash, pending);
+  }
+  await pending;
+}
+
 /*
   processAudioClip:
-    - Computes a hash from (message + instructions) for caching.
-    - If the MP3 is not cached, calls the OpenAI TTS API.
-    - After obtaining the MP3, we standardize it by converting it into a WAV file
-      with a fixed sample rate of 44100 Hz and stereo channels.
-    - The standardized WAV file is then passed into convertToMp4.
-    - Finally, the resulting MP4 is Base64-encoded and stored in MongoDB.
+    - Computes a hash from (voice + message + instructions) for caching.
+    - If the MP3 is not cached, calls the OpenAI TTS API (deduplicated per hash).
+    - Standardizes the cached MP3 into a per-job WAV (44100 Hz, stereo) under temp/.
+    - Encodes the WAV into the MP4 via convertToMp4.
+    - Stores the Base64 MP4 in MongoDB and removes the per-job temp files.
 */
 async function processAudioClip(jobId, voiceId, message, instructions, staticLevel, visualMode) {
-  try {
-    // Include voiceId in the cache key (a clip generated with one voice must not
-    // be served for a request specifying a different voice), and delimit fields
-    // with a NUL so "ab"+"c" can't collide with "a"+"bc".
-    const hash = crypto.createHash('sha512').update([voiceId, message, instructions].join('\u0000')).digest('hex');
-    const mp3Filename = hash + ".mp3";
-    const mp3FilePath = path.join(audioCachePath, mp3Filename);
-    const standardizedAudioFilename = "std_" + hash + ".wav";
-    const standardizedAudioPath = path.join(audioCachePath, standardizedAudioFilename);
+  // Include voiceId in the cache key (a clip generated with one voice must not
+  // be served for a request specifying a different voice), and delimit fields
+  // with a NUL so "ab"+"c" can't collide with "a"+"bc".
+  const hash = crypto.createHash('sha512').update([voiceId, message, instructions].join('\u0000')).digest('hex');
+  const mp3FilePath = path.join(audioCachePath, hash + ".mp3");
+  const tempDir = ensureDirExsist('temp');
+  const wavFilePath = path.join(tempDir, jobId + ".wav");
+  const mp4FilePath = path.join(tempDir, jobId + ".mp4");
 
-    if (!fs.existsSync(standardizedAudioPath)) {
-      logger.info("Audio File not found in cache. Calling OpenAI TTS API.", { hash });
-      const openai = createClient();
-      const mp3Response = await openai.audio.speech.create({
-        model: "gpt-4o-mini-tts",
-        voice: voiceId,
-        input: message,
-        instructions: instructions,
-      });
-      const arrayBuffer = await mp3Response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      fs.writeFileSync(mp3FilePath, buffer);
-      logger.info(`Standardizing audio file ${hash}`, { original: mp3FilePath, standardized: standardizedAudioPath });
-      await standardizeAudioFile(mp3FilePath, standardizedAudioPath, "44100");
-      fs.unlinkSync(mp3FilePath);
-    } else {
-      logger.info("Using cached File.", { hash });
+  try {
+    await ensureCachedSpeech(hash, voiceId, message, instructions, mp3FilePath);
+
+    logger.info(`Standardizing audio file ${hash}`, { original: mp3FilePath, standardized: wavFilePath });
+    try {
+      await standardizeAudioFile(mp3FilePath, wavFilePath, "44100");
+    } catch (err) {
+      // Unreadable clip: evict so the next request re-fetches. Only on a decode failure -
+      // a kill-timeout on an overloaded host says nothing about the file, and evicting
+      // would re-bill a good clip.
+      if (err.ffmpegExitCode !== undefined) fs.rmSync(mp3FilePath, { force: true });
+      throw err;
     }
-    
-    // Convert the standardized WAV to an MP4 video.
-    const tempDir = ensureDirExsist('temp');
-    const mp4FilePath = path.join(tempDir, jobId + ".mp4");
-    await convertToMp4(standardizedAudioPath, mp4FilePath, staticLevel, visualMode);
-    
-    const fileBuffer = fs.readFileSync(mp4FilePath);
-    const fileBase64 = fileBuffer.toString('base64');
-    
+
+    await convertToMp4(wavFilePath, mp4FilePath, staticLevel, visualMode);
+    const fileBase64 = fs.readFileSync(mp4FilePath).toString('base64');
+
     await AudioModel.updateJob(jobId, {
       status: 'Success',
       file: fileBase64,
       updatedAt: new Date()
     });
-    
-    // cleanup the temporary MP4 file.
-    fs.unlinkSync(mp4FilePath);
   } catch (error) {
     logger.error(`Error processing audio clip ${error.message}`, { error: error.message });
     await AudioModel.updateJob(jobId, {
@@ -359,6 +467,9 @@ async function processAudioClip(jobId, voiceId, message, instructions, staticLev
       error: error.message,
       updatedAt: new Date()
     });
+  } finally {
+    fs.rmSync(wavFilePath, { force: true });
+    fs.rmSync(mp4FilePath, { force: true });
   }
 }
 
@@ -470,33 +581,20 @@ async function convertToMp4(inputPath, outputPath, staticLevel, visualMode) {
     }
   }
   
-  // Spawn FFmpeg with the constructed arguments.
-  return new Promise((resolve, reject) => {
-    const ffmpegProc = spawn(ffmpegPath, ffmpegArgs);
-    
-    ffmpegProc.stderr.on('data', (data) => {
-      logger.debug(`FFmpeg processing:${data.toString().trim()}`, {
-        data: data.toString().trim(),
-        inputPath,
-        outputPath
-      });
-    });
-    
-    ffmpegProc.on('close', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        const errorMessage = `FFmpeg exited with code ${code}`;
-        logger.error(errorMessage, { inputPath, outputPath });
-        reject(new Error(errorMessage));
-      }
-    });
-    
-    ffmpegProc.on('error', (err) => {
-      logger.error('FFmpeg encountered an error', { error: err.message, inputPath, outputPath });
-      reject(err);
-    });
-  });
+  // Run FFmpeg with the constructed arguments.
+  let code;
+  try {
+    ({ code } = await runFfmpeg(ffmpegArgs, 'encode'));
+  } catch (err) {
+    logger.error('FFmpeg encountered an error', { error: err.message, inputPath, outputPath });
+    throw err;
+  }
+  if (code !== 0) {
+    const errorMessage = `FFmpeg exited with code ${code}`;
+    logger.error(errorMessage, { inputPath, outputPath });
+    throw new Error(errorMessage);
+  }
 }
 
 module.exports = router;
+module.exports.stageBinary = stageBinary; // for test-media.js

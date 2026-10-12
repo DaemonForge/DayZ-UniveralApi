@@ -3,11 +3,12 @@ const express = require('express');
 const router = express.Router();
 const fs = require('fs');
 const { promises: fsPromises } = fs;
-const os = require('os');
 const path = require('path');
-const { exec, execSync } = require('child_process');
+const { exec, execFileSync } = require('child_process');
 const https = require('https');
 const http = require('http');
+const { Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 const { createLogger, NormalizeToGUID, ensureDirExsist, GenerateLimiter } = require('../utils');
 const { requireServerAuth, requirePlayerOrServerAuth } = require('../auth/utils');
 const logger = createLogger(global.logger, 'images');
@@ -26,100 +27,100 @@ const crypto = require('crypto');
 let imageConversionTool = null;
 let imageConversionAvailable = false;
 
+// Where a shipped binary can live, depending on how the service runs:
+//   packaged Electron: extraFiles put texconv.exe next to the executable
+//   pkg build:         bin/ next to the executable (build:linux copies ffmpeg + magick there)
+//   source (node bin.js / npm run dev / electron .): the repo's bin/ folder
+const exeDir = path.dirname(process.execPath);
+const repoBinDir = path.join(global.rootPath || path.join(__dirname, '..'), 'bin');
+const firstExisting = (...candidates) => candidates.find(p => fs.existsSync(p));
+
+// Copies a shipped binary into SAVEPATH/bin (the service's own data directory, not the
+// shared system temp dir where any local user could plant a file under the expected name)
+// and returns the staged path. Always re-copied at boot, via temp + rename so a worker that
+// is already executing the previous copy is not disturbed. Same helper as controllers/tts.js.
+function stageBinary(sourcePath, name) {
+     const target = path.join(ensureDirExsist('bin'), name);
+     const tmp = `${target}.${process.pid}.tmp`;
+     try {
+          fs.copyFileSync(sourcePath, tmp);
+          fs.chmodSync(tmp, 0o755);
+          fs.renameSync(tmp, target);
+          return target;
+     } catch (e) {
+          fs.rmSync(tmp, { force: true });
+          if (fs.existsSync(target)) return target; // our earlier copy, busy in another worker
+          logger.warn(`Could not stage ${name}: ${e.message}`);
+          return sourcePath;
+     }
+}
+
+// Runs `command -version` / `command identify -list format` without a shell, so it is the
+// same on Windows (where `2>/dev/null` is a file path) and POSIX. Returns the tool
+// descriptor when the binary is ImageMagick with DDS support, else null.
+function probeMagick(command) {
+     const run = (args) => execFileSync(command, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+     try {
+          const ver = run(['-version']);
+          if (!ver.includes('ImageMagick')) return null;
+          const useMagick7 = ver.includes('Version: ImageMagick 7');
+          const fmts = useMagick7 ? run(['identify', '-list', 'format']) : execFileSync('identify', ['-list', 'format'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+          if (!fmts.includes('DDS')) return null;
+          return { type: 'imagemagick', command, version: useMagick7 ? 7 : 6 };
+     } catch (e) {
+          return null;
+     }
+}
+
 function detectImageConversionTool() {
      if (process.platform === 'win32') {
-          // Windows: Use texconv.exe
-          let texconvPath;
-          if (process.defaultApp) {
-                texconvPath = path.join(global.rootPath || __dirname, 'bin', 'texconv.exe');
-          } else {
-                texconvPath = path.join(path.dirname(process.execPath), 'texconv.exe');
-          }
-          
-          if (fs.existsSync(texconvPath)) {
+          const texconvPath = firstExisting(path.join(exeDir, 'texconv.exe'), path.join(exeDir, 'bin', 'texconv.exe'), path.join(repoBinDir, 'texconv.exe'));
+          if (texconvPath) {
                 imageConversionTool = { type: 'texconv', path: texconvPath };
                 imageConversionAvailable = true;
                 logger.info(`Image conversion: Using texconv at ${texconvPath}`);
                 return;
           }
      }
-     
-     // Check for bundled magick binary next to the executable (Linux pkg builds)
-     if (process.pkg && process.platform !== 'win32') {
-          const bundledMagick = path.join(path.dirname(process.execPath), 'bin', 'magick');
-          if (fs.existsSync(bundledMagick)) {
-               // Copy to temp dir and make executable so we can invoke it
-               const tempDir = os.tmpdir();
-               const targetPath = path.join(tempDir, 'uf-magick');
-               if (!fs.existsSync(targetPath)) {
-                    fs.copyFileSync(bundledMagick, targetPath);
-                    try { fs.chmodSync(targetPath, 0o755); } catch (e) { /* ignore */ }
+
+     // Shipped magick binary (pkg build or source checkout), staged as an executable copy:
+     // a pkg snapshot cannot be executed in place.
+     if (process.platform !== 'win32') {
+          const bundledMagick = firstExisting(path.join(exeDir, 'bin', 'magick'), path.join(repoBinDir, 'magick'));
+          if (bundledMagick) {
+               const targetPath = stageBinary(bundledMagick, 'uf-magick');
+               const tool = probeMagick(targetPath);
+               if (tool) {
+                    imageConversionTool = tool;
+                    imageConversionAvailable = true;
+                    logger.info(`Image conversion: Using bundled ImageMagick at ${targetPath}`);
+                    return;
                }
-               // Verify it works and has DDS support
-               try {
-                    const ver = execSync(`"${targetPath}" -version 2>/dev/null`, { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
-                    if (ver.includes('ImageMagick')) {
-                         const fmts = execSync(`"${targetPath}" identify -list format 2>/dev/null`, { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
-                         if (fmts.includes('DDS')) {
-                              const useMagick7 = ver.includes('Version: ImageMagick 7');
-                              imageConversionTool = { type: 'imagemagick', command: targetPath, version: useMagick7 ? 7 : 6 };
-                              imageConversionAvailable = true;
-                              logger.info(`Image conversion: Using bundled ImageMagick at ${targetPath}`);
-                              return;
-                         }
-                    }
-               } catch (e) {
-                    logger.debug('Bundled magick binary failed verification, falling back to system ImageMagick');
-               }
+               logger.debug('Bundled magick binary failed verification, falling back to system ImageMagick');
           }
      }
 
-     // Linux/macOS: Check for ImageMagick (supports DDS with DXT5 compression)
-     try {
-          // Check if ImageMagick is installed and supports DDS
-          const magickVersion = execSync('magick -version 2>/dev/null || convert -version 2>/dev/null', { 
-                encoding: 'utf8',
-                timeout: 5000,
-                stdio: ['pipe', 'pipe', 'pipe']
-          });
-          
-          if (magickVersion.includes('ImageMagick')) {
-                // Check if DDS is supported
-                const formats = execSync('magick identify -list format 2>/dev/null || identify -list format 2>/dev/null', {
-                     encoding: 'utf8',
-                     timeout: 5000,
-                     stdio: ['pipe', 'pipe', 'pipe']
-                });
-                
-                if (formats.includes('DDS')) {
-                     // Determine if using ImageMagick 7 (magick command) or 6 (convert command)
-                     const useMagick7 = magickVersion.includes('Version: ImageMagick 7');
-                     imageConversionTool = { 
-                          type: 'imagemagick', 
-                          command: useMagick7 ? 'magick' : 'convert',
-                          version: useMagick7 ? 7 : 6
-                     };
-                     imageConversionAvailable = true;
-                     logger.info(`Image conversion: Using ImageMagick ${useMagick7 ? '7' : '6'} for DDS conversion`);
-                     return;
-                }
-          }
-     } catch (e) {
-          // ImageMagick not available or error checking
-          logger.debug('ImageMagick not detected or DDS not supported');
+     // System ImageMagick 7 (`magick`) or 6 (`convert`; on Windows `convert` is a disk
+     // utility, which the 'ImageMagick' version check rejects).
+     const systemTool = probeMagick('magick') || probeMagick('convert');
+     if (systemTool) {
+          imageConversionTool = systemTool;
+          imageConversionAvailable = true;
+          logger.info(`Image conversion: Using ImageMagick ${systemTool.version} for DDS conversion`);
+          return;
      }
-     
-     // Fallback: Check for texconv on Linux (wine or native build)
+
+     // Fallback: a native/wine texconv build shipped in bin/
      if (process.platform !== 'win32') {
-          const texconvLinuxPath = path.join(path.dirname(process.execPath), 'bin', 'texconv');
-          if (fs.existsSync(texconvLinuxPath)) {
+          const texconvLinuxPath = firstExisting(path.join(exeDir, 'bin', 'texconv'), path.join(repoBinDir, 'texconv'));
+          if (texconvLinuxPath) {
                 imageConversionTool = { type: 'texconv-linux', path: texconvLinuxPath };
                 imageConversionAvailable = true;
                 logger.info(`Image conversion: Using Linux texconv at ${texconvLinuxPath}`);
                 return;
           }
      }
-     
+
      logger.warn('Image conversion: No supported tool found (texconv or ImageMagick with DDS support)');
      logger.warn('On Linux, install ImageMagick: apt install imagemagick or dnf install ImageMagick');
 }
@@ -131,53 +132,43 @@ detectImageConversionTool();
     Helper: downloadFile
 */
 const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024; // 25 MB cap
-const DOWNLOAD_TIMEOUT_MS = 20000;
+// The mod gives up after 30 s and /Images/Discord may download twice (stale URL, then the
+// refreshed one), so each download gets 20 s in total; an avatar is well under 1 MB.
+const DOWNLOAD_TIMEOUT_MS = 10000;            // idle (no bytes) timeout
+const DOWNLOAD_TOTAL_MS = 20000;              // overall deadline, so a slow drip cannot hold the request open
 
-function downloadFile(fileUrl, destination) {
+// Streams the body to `destination` through stream.pipeline: on any failure (non-200,
+// size cap, idle timeout, deadline, socket reset) pipeline destroys every stream, so the
+// file descriptor is closed before the partial file is removed. The old hand-rolled
+// response.pipe(file) left the WriteStream (and its fd) open on each of those paths.
+async function downloadFile(fileUrl, destination, { timeoutMs = DOWNLOAD_TIMEOUT_MS, totalMs = DOWNLOAD_TOTAL_MS, maxBytes = DOWNLOAD_MAX_BYTES } = {}) {
      const client = fileUrl.startsWith('https') ? https : http;
-     return new Promise((resolve, reject) => {
-          // Settle exactly once. The original code only handled request-phase and
-          // file-write errors, so a socket reset mid-body (response 'error') left
-          // the promise pending forever and hung the awaiting request. It also had
-          // no timeout or size cap.
-          let settled = false;
-          const finish = (err) => {
-                if (settled) return;
-                settled = true;
-                if (err) {
-                     fs.unlink(destination, () => {}); // Cleanup on error.
-                     logger.error(`downloadFile: ${err.message}`);
-                     reject(err);
-                } else {
-                     logger.debug(`downloadFile: File downloaded to ${destination}`);
-                     resolve();
-                }
-          };
-
-          const request = client.get(fileUrl, (response) => {
-                if (response.statusCode !== 200) {
-                     response.resume(); // drain so the socket can be reused/closed
-                     return finish(new Error(`Failed to download file. HTTP Status Code: ${response.statusCode}`));
-                }
-                let downloaded = 0;
-                response.on('data', (chunk) => {
-                     downloaded += chunk.length;
-                     if (downloaded > DOWNLOAD_MAX_BYTES) {
-                          finish(new Error('Downloaded file exceeds size limit'));
-                          request.destroy();
+     try {
+          await new Promise((resolve, reject) => {
+                const request = client.get(fileUrl, { signal: AbortSignal.timeout(totalMs) }, (response) => {
+                     if (response.statusCode !== 200) {
+                          response.resume(); // drain so the socket can be reused/closed
+                          return reject(new Error(`Failed to download file. HTTP Status Code: ${response.statusCode}`));
                      }
+                     let downloaded = 0;
+                     const sizeCap = new Transform({
+                          transform(chunk, encoding, callback) {
+                                downloaded += chunk.length;
+                                if (downloaded > maxBytes) return callback(new Error('Downloaded file exceeds size limit'));
+                                callback(null, chunk);
+                          }
+                     });
+                     pipeline(response, sizeCap, fs.createWriteStream(destination)).then(resolve, reject);
                 });
-                response.on('error', (err) => finish(err));
-                const file = fs.createWriteStream(destination);
-                file.on('finish', () => file.close(() => finish()));
-                file.on('error', (err) => finish(err));
-                response.pipe(file);
+                request.on('error', reject);
+                request.setTimeout(timeoutMs, () => request.destroy(new Error('Download timed out')));
           });
-          request.on('error', (err) => finish(err));
-          request.setTimeout(DOWNLOAD_TIMEOUT_MS, () => {
-                request.destroy(new Error('Download timed out'));
-          });
-     });
+          logger.debug(`downloadFile: File downloaded to ${destination}`);
+     } catch (err) {
+          fs.rmSync(destination, { force: true }); // Cleanup on error.
+          logger.error(`downloadFile: ${err.message}`);
+          throw err;
+     }
 }
 
 /*
@@ -215,59 +206,44 @@ async function convertPngToDdsBase64(imageUrl) {
     
      const inputFilePath = path.join(tmpDir, `${urlHash}.png`);
      const ddsOutputFile = path.join(tmpDir, `${urlHash}.dds`);
-     
-     // Cleanup any existing files
-     if (fs.existsSync(inputFilePath)) {
-          fs.unlinkSync(inputFilePath);
-     }
-     if (fs.existsSync(ddsOutputFile)) {    
-          fs.unlinkSync(ddsOutputFile);
-     }
-     
-     // Download the PNG
-     await downloadFile(imageUrl, inputFilePath);
 
-     // Build and run the conversion command based on available tool
+     // Build the conversion command based on available tool
      let conversionCommand;
-     
+
      switch (imageConversionTool.type) {
           case 'texconv':
                 // Windows texconv.exe
                 conversionCommand = `"${imageConversionTool.path}" -f DXT5 -o "${tmpDir}" "${inputFilePath}"`;
                 break;
-                
+
           case 'imagemagick':
                 // ImageMagick (Linux/macOS/Windows)
                 // Use DXT5 compression for DDS output
-                conversionCommand = `${imageConversionTool.command} "${inputFilePath}" -define dds:compression=dxt5 "${ddsOutputFile}"`;
+                conversionCommand = `"${imageConversionTool.command}" "${inputFilePath}" -define dds:compression=dxt5 "${ddsOutputFile}"`;
                 break;
-                
+
           case 'texconv-linux':
                 // Linux native texconv (if available)
                 conversionCommand = `"${imageConversionTool.path}" -f DXT5 -o "${tmpDir}" "${inputFilePath}"`;
                 break;
-                
+
           default:
                 throw new Error('Unknown image conversion tool type');
      }
-     
-     logger.info(`convertPngToDdsBase64: Running conversion command`);
-     await execCommand(conversionCommand);
 
-     // Read the DDS file and return its Base64 encoding
-     const ddsBuffer = await fsPromises.readFile(ddsOutputFile);
-     const base64DDS = ddsBuffer.toString('base64');
-     logger.info(`convertPngToDdsBase64: Conversion successful`);
-
-     // Cleanup temporary files
+     // The temp files are removed on every path: a failed conversion (webp/gif/non-image
+     // body behind an extension-less avatar URL) used to leave the PNG and a partial DDS behind.
      try {
-          fs.unlinkSync(inputFilePath);
-          fs.unlinkSync(ddsOutputFile);
-     } catch(err) {
-          logger.error(`convertPngToDdsBase64: Error cleaning up temporary files: ${err.message}`);
+          await downloadFile(imageUrl, inputFilePath);
+          logger.info(`convertPngToDdsBase64: Running conversion command`);
+          await execCommand(conversionCommand);
+          const base64DDS = (await fsPromises.readFile(ddsOutputFile)).toString('base64');
+          logger.info(`convertPngToDdsBase64: Conversion successful`);
+          return base64DDS;
+     } finally {
+          fs.rmSync(inputFilePath, { force: true });
+          fs.rmSync(ddsOutputFile, { force: true });
      }
-     
-     return base64DDS;
 }
 
 /*
@@ -340,3 +316,7 @@ router.post('/Discord/:GUID', requirePlayerOrServerAuth, async (req, res) => {
 });
 
 module.exports = router;
+// for test-media.js
+module.exports.downloadFile = downloadFile;
+module.exports.getImageConversionTool = () => imageConversionTool;
+module.exports.stageBinary = stageBinary;

@@ -1,18 +1,31 @@
 /**
  * One-time script to ensure all KB documents have embeddings
- * 
+ *
  * Run with: node ensure-embeddings.js
- * 
- * This script:
- * 1. Lists all KBs
- * 2. Finds any documents/chunks missing embeddings
- * 3. Generates embeddings for them
- * 
+ *   Set UF_SAVE_PATH to the directory holding config.json when it is not the current
+ *   directory (same as bin.js; Electron installs point it at the app's userData folder).
+ *
+ * Finds every KB chunk without an embedding, or embedded with a model other than the
+ * configured EmbeddingModel, and (re-)embeds it. Same code path as the service's startup
+ * check and POST /KB/:kbId/regenerate-embeddings (models/kb.js ensureAllEmbeddings).
+ *
  * This runs independently of the server.
  */
 
+const path = require('path');
+const fs = require('fs');
+
 // Initialize globals needed by modules
-global.SAVEPATH = './';
+global.SAVEPATH = path.resolve(process.env.UF_SAVE_PATH || './') + path.sep;
+
+// Refuse to run without the service's config: configLoader would otherwise write a brand-new
+// default config.json (new ServerAuth, default DBServer/DB) and a logs/ folder right here,
+// and this script would silently "repair" an empty default database.
+const configPath = path.join(global.SAVEPATH, 'config.json');
+if (!fs.existsSync(configPath)) {
+    console.error(`No config.json found at ${configPath}.\nRun this script from the service's data directory, or set UF_SAVE_PATH to it (Electron installs: the app's userData folder).`);
+    process.exit(1);
+}
 
 // Initialize logger
 const logModule = require('./log');
@@ -23,6 +36,7 @@ global.config = require('./configLoader');
 
 const kbModel = require('./models/kb');
 const kbController = require('./controllers/kb');
+const { closeDb } = require('./models/db');
 
 const colors = {
     reset: '\x1b[0m',
@@ -44,91 +58,48 @@ async function main() {
     log('╚══════════════════════════════════════════╝', 'cyan');
 
     try {
-        // Step 1: List all KBs
+        log(`\nConfig: ${path.join(global.SAVEPATH, 'config.json')}`, 'dim');
         log('\n1. Listing all Knowledge Bases...', 'dim');
         const kbs = await kbModel.listKBs();
-        
+
         if (kbs.length === 0) {
             log('No Knowledge Bases found.', 'yellow');
+            await closeDb();
             process.exit(0);
         }
-        
+
         log(`Found ${kbs.length} KB(s):`, 'green');
         kbs.forEach(kb => log(`  - ${kb.kbId}: ${kb.name} (${kb.documentCount} docs)`, 'dim'));
 
-        // Step 2: Check each KB for missing embeddings
-        log('\n2. Checking for missing embeddings...', 'dim');
-        
-        let totalDocsChecked = 0;
-        let totalMissing = 0;
-        let totalFixed = 0;
-        let totalFailed = 0;
-
-        for (const kb of kbs) {
-            log(`\n   Checking KB: ${kb.kbId}`, 'cyan');
-            
-            const missingChunks = await kbModel.getDocumentsMissingEmbeddings(kb.kbId);
-            
-            if (missingChunks.length === 0) {
-                log(`   ✓ All documents have embeddings`, 'green');
-                continue;
-            }
-
-            // Group by documentId
-            const byDoc = {};
-            for (const chunk of missingChunks) {
-                if (!byDoc[chunk.documentId]) byDoc[chunk.documentId] = [];
-                byDoc[chunk.documentId].push(chunk);
-            }
-
-            const docCount = Object.keys(byDoc).length;
-            totalDocsChecked += docCount;
-            totalMissing += docCount;
-            
-            log(`   Found ${docCount} document(s) missing embeddings (${missingChunks.length} chunks)`, 'yellow');
-
-            // Step 3: Generate embeddings for each document
-            for (const [documentId, chunks] of Object.entries(byDoc)) {
-                try {
-                    chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
-                    const contents = chunks.map(c => c.content);
-                    
-                    log(`   Generating ${contents.length} embedding(s) for: ${chunks[0].name}...`, 'dim');
-                    
-                    const embeddings = await kbController.generateEmbeddings(contents);
-                    await kbModel.updateDocumentEmbeddings(kb.kbId, documentId, embeddings);
-                    
-                    totalFixed++;
-                    log(`   ✓ ${chunks[0].name} - ${embeddings.length} embedding(s) created`, 'green');
-                } catch (err) {
-                    totalFailed++;
-                    log(`   ✗ ${chunks[0]?.name || documentId} - Failed: ${err.message}`, 'red');
-                }
-            }
+        log('\n2. Embedding documents that are missing or stale...', 'dim');
+        const result = await kbModel.ensureAllEmbeddings(kbController.generateEmbeddings);
+        if (result.error) {
+            throw new Error(result.error);
         }
 
         // Summary
         log('\n========================================', 'cyan');
         log('SUMMARY', 'cyan');
         log('========================================', 'cyan');
-        
-        if (totalMissing === 0) {
+
+        if (result.totalMissing === 0) {
             log('✓ All documents in all KBs have embeddings!', 'green');
         } else {
-            log(`Documents checked: ${totalDocsChecked}`, 'dim');
-            log(`Missing embeddings: ${totalMissing}`, 'yellow');
-            log(`Successfully fixed: ${totalFixed}`, 'green');
-            if (totalFailed > 0) {
-                log(`Failed: ${totalFailed}`, 'red');
+            log(`Documents needing embeddings: ${result.totalMissing}`, 'yellow');
+            log(`Successfully embedded: ${result.fixed}`, 'green');
+            if (result.failed > 0) {
+                log(`Failed: ${result.failed} (see the service log for the per-document error)`, 'red');
             }
         }
-        
+
         log('\n✓ Done!', 'green');
-        process.exit(totalFailed > 0 ? 1 : 0);
-        
+        await closeDb();
+        process.exit(result.failed > 0 ? 1 : 0);
+
     } catch (err) {
         log(`\n✗ Error: ${err.message}`, 'red');
         console.error(err.stack);
+        await closeDb();
         process.exit(1);
     }
 }

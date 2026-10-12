@@ -29,14 +29,15 @@ const {
     deleteDocument,
     vectorSearch,
     textSearch,
-    getDocumentsMissingEmbeddings,
+    regenerateEmbeddings,
     splitTextIntoChunks,
     EMBEDDING_DIMENSIONS,
     MAX_CHUNK_SIZE,
     RECOMMENDED_CHUNK_SIZE
 } = require('../models/kb');
 
-// Configure multer for file uploads (memory storage)
+// Configure multer for file uploads (memory storage).
+// Legacy binary .doc is not accepted: mammoth only reads the .docx zip format.
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -50,19 +51,47 @@ const upload = multer({
             'application/xml',
             'application/json',
             'application/pdf',
-            'application/msword',
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         ];
-        const allowedExtensions = ['.txt', '.md', '.xml', '.json', '.pdf', '.doc', '.docx'];
-        
+        const allowedExtensions = ['.txt', '.md', '.xml', '.json', '.pdf', '.docx'];
+
         const ext = file.originalname.toLowerCase().substring(file.originalname.lastIndexOf('.'));
         if (allowedTypes.includes(file.mimetype) || allowedExtensions.includes(ext)) {
             cb(null, true);
         } else {
-            cb(new Error(`File type not allowed: ${file.mimetype} (${ext})`));
+            cb(new Error(`File type not allowed: ${file.mimetype} (${ext}). Supported: ${allowedExtensions.join(', ')}`));
         }
     }
 });
+
+// A rejected file (type or the 50 MB limit) is a bad request, not a server error.
+const uploadSingleFile = (req, res, next) => upload.single('file')(req, res, (err) => {
+    if (err) return res.status(400).json({ Status: 'Error', Error: err.message });
+    next();
+});
+
+// OpenAI caps an embeddings request at 2,048 inputs and 300,000 tokens in total. Batches are
+// cut by count AND by characters: documents chunked before MAX_CHUNK_SIZE was lowered still
+// hold 22,000-char chunks, and dense text runs near one token per character.
+const EMBEDDING_BATCH_SIZE = 32;
+const EMBEDDING_BATCH_CHARS = 250000;
+
+function batchTexts(texts) {
+    const batches = [];
+    let current = [];
+    let chars = 0;
+    for (const text of texts) {
+        if (current.length > 0 && (current.length >= EMBEDDING_BATCH_SIZE || chars + text.length > EMBEDDING_BATCH_CHARS)) {
+            batches.push(current);
+            current = [];
+            chars = 0;
+        }
+        current.push(text);
+        chars += text.length;
+    }
+    if (current.length > 0) batches.push(current);
+    return batches;
+}
 
 // Initialize OpenAI client
 let openai = null;
@@ -98,72 +127,80 @@ async function generateEmbeddings(texts, maxRetries = 3) {
         throw new Error('No texts provided for embedding');
     }
     
-    // Check for empty texts
-    const validTexts = textsArray.filter(t => t && t.trim().length > 0);
-    if (validTexts.length !== textsArray.length) {
-        logger.warn('generateEmbeddings: Some texts were empty', { 
-            provided: textsArray.length, 
-            valid: validTexts.length 
-        });
+    // Callers assign result[i] to chunk i, so the result must have one vector per input.
+    // An empty text cannot be embedded and must not be silently dropped (that shifted
+    // every later vector onto the wrong chunk).
+    const emptyIndex = textsArray.findIndex(t => typeof t !== 'string' || t.trim().length === 0);
+    if (emptyIndex !== -1) {
+        throw new Error(`Text #${emptyIndex} is empty and cannot be embedded`);
     }
-    
-    if (validTexts.length === 0) {
-        throw new Error('All provided texts were empty');
-    }
-    
-    logger.info('generateEmbeddings: Starting embedding generation', { 
-        textCount: validTexts.length, 
-        totalChars: validTexts.reduce((sum, t) => sum + t.length, 0),
+
+    logger.info('generateEmbeddings: Starting embedding generation', {
+        textCount: textsArray.length,
+        totalChars: textsArray.reduce((sum, t) => sum + t.length, 0),
         dimensions: EMBEDDING_DIMENSIONS
     });
-    
-    let lastError;
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        try {
-            const embeddingModel = getEmbeddingModel();
-            const response = await ai.embeddings.create({
-                model: embeddingModel,
-                input: validTexts,
-                // 'dimensions' is only valid for OpenAI's text-embedding-3 models;
-                // custom/compat models return their native dimensions.
-                ...(embeddingModel === 'text-embedding-3-large' ? { dimensions: EMBEDDING_DIMENSIONS } : {})
-            });
 
-            logger.info('generateEmbeddings: Embeddings generated successfully', { 
-                embeddingCount: response.data.length,
-                usage: response.usage,
-                attempt
-            });
-            return response.data.map(d => d.embedding);
-        } catch (err) {
-            lastError = err;
-            
-            // Check if it's a retryable error (rate limit, server error, timeout)
-            const isRetryable = err.status === 429 || err.status >= 500 || 
-                                err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET';
-            
-            if (isRetryable && attempt < maxRetries) {
-                const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000); // Exponential backoff, max 10s
-                logger.warn('generateEmbeddings: Retrying after error', { 
-                    error: err.message, 
-                    attempt, 
-                    maxRetries,
-                    retryDelay: delay 
+    const embeddingModel = getEmbeddingModel();
+    const embedBatch = (input) => ai.embeddings.create({
+        model: embeddingModel,
+        input,
+        // 'dimensions' is only valid for OpenAI's text-embedding-3 models;
+        // custom/compat models return their native dimensions.
+        ...(embeddingModel === 'text-embedding-3-large' ? { dimensions: EMBEDDING_DIMENSIONS } : {})
+    });
+
+    // Retried per batch, so a transient failure late in a large document does not
+    // re-bill the batches that already succeeded.
+    const embedBatchWithRetry = async (input) => {
+        let lastError;
+        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                const response = await embedBatch(input);
+                logger.info('generateEmbeddings: Embeddings generated successfully', {
+                    embeddingCount: response.data.length,
+                    usage: response.usage,
+                    attempt
                 });
-                await new Promise(r => setTimeout(r, delay));
-            } else {
-                logger.error('generateEmbeddings: Failed to generate embeddings', { 
-                    error: err.message, 
-                    stack: err.stack,
-                    attempt,
-                    isRetryable
-                });
-                throw err;
+                return response.data.map(d => d.embedding);
+            } catch (err) {
+                lastError = err;
+
+                // Check if it's a retryable error (rate limit, server error, timeout)
+                const isRetryable = err.status === 429 || err.status >= 500 ||
+                                    err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET';
+
+                if (isRetryable && attempt < maxRetries) {
+                    const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000); // Exponential backoff, max 10s
+                    logger.warn('generateEmbeddings: Retrying after error', {
+                        error: err.message,
+                        attempt,
+                        maxRetries,
+                        retryDelay: delay
+                    });
+                    await new Promise(r => setTimeout(r, delay));
+                } else {
+                    logger.error('generateEmbeddings: Failed to generate embeddings', {
+                        error: err.message,
+                        stack: err.stack,
+                        attempt,
+                        isRetryable
+                    });
+                    throw err;
+                }
             }
         }
+        throw lastError;
+    };
+
+    const embeddings = [];
+    for (const batch of batchTexts(textsArray)) {
+        embeddings.push(...await embedBatchWithRetry(batch));
     }
-    
-    throw lastError;
+    if (embeddings.length !== textsArray.length) {
+        throw new Error(`Embedding provider returned ${embeddings.length} vectors for ${textsArray.length} inputs`);
+    }
+    return embeddings;
 }
 
 /**
@@ -183,16 +220,26 @@ async function extractTextFromFile(buffer, filename, mimetype) {
             case '.json':
                 return buffer.toString('utf-8');
             
-            case '.pdf':
-                if (!pdf) pdf = require('pdf-parse');
-                const pdfData = await pdf(buffer);
-                return pdfData.text;
-            
+            case '.pdf': {
+                // pdf-parse v2: a PDFParse class, not the v1 default function.
+                if (!pdf) pdf = require('pdf-parse').PDFParse;
+                const parser = new pdf({ data: buffer });
+                try {
+                    const { text } = await parser.getText({ pageJoiner: '\n' }); // default joiner stamps "-- 1 of N --" per page
+                    return text;
+                } finally {
+                    await parser.destroy();
+                }
+            }
+
             case '.doc':
-            case '.docx':
+                throw new Error('legacy .doc is not supported, save the file as .docx');
+
+            case '.docx': {
                 const result = await mammoth.extractRawText({ buffer });
                 return result.value;
-            
+            }
+
             default:
                 // Try to read as text
                 return buffer.toString('utf-8');
@@ -216,7 +263,11 @@ async function extractRelevantExcerpts(query, results, model) {
     if (!ai) {
         throw new Error('OpenAI API not configured');
     }
-    const useModel = model || (isCompatMode() ? getDefaultModel() : 'gpt-5-mini');
+    // On a compatible provider a stored 'gpt-5-mini' (the old hard-coded default) does
+    // not exist; use the configured DefaultModel instead.
+    const useModel = isCompatMode()
+        ? ((model && model !== 'gpt-5-mini') ? model : getDefaultModel())
+        : (model || 'gpt-5-mini');
 
     const combinedContent = results.map((r, i) =>
         `[Document ${i + 1}: ${r.name}]\n${r.contextHint ? `Context: ${r.contextHint}\n` : ''}${r.content}`
@@ -234,7 +285,10 @@ async function extractRelevantExcerpts(query, results, model) {
             model: useModel,
             instructions: `You are a precise information extractor. Given a query and multiple document excerpts, extract ONLY the most relevant sentences or paragraphs that directly answer or relate to the query. Keep your response concise and focused. Include document names for attribution. If no relevant information is found, say "No relevant information found."`,
             input: `Query: ${query}\n\nDocuments:\n${combinedContent}`,
-            temperature: 0.3,
+            // No temperature: gpt-5 / o-series reasoning models reject it with 400. Those
+            // models also spend max_output_tokens on hidden reasoning first, so keep that
+            // small for a plain extraction task (createResponse drops it in compat mode).
+            ...(/^(gpt-5|o\d)/.test(useModel) ? { reasoning: { effort: 'low' } } : {}),
             max_output_tokens: 2000
         });
 
@@ -379,7 +433,7 @@ router.get('/:kbId/documents', requireServerAuth, async (req, res) => {
  * POST /KB/:kbId/documents
  * Multipart form: file, name?, contextHint?
  */
-router.post('/:kbId/documents', requireServerAuth, upload.single('file'), async (req, res) => {
+router.post('/:kbId/documents', requireServerAuth, uploadSingleFile, async (req, res) => {
     try {
         const { kbId } = req.params;
         const { name, contextHint } = req.body;
@@ -423,7 +477,7 @@ router.post('/:kbId/documents', requireServerAuth, upload.single('file'), async 
         try {
             const chunks = splitTextIntoChunks(content);
             const embeddings = await generateEmbeddings(chunks);
-            await updateDocumentEmbeddings(kbId, result.documentId, embeddings);
+            await updateDocumentEmbeddings(kbId, result.documentId, embeddings, result.chunkIds);
             result.hasEmbedding = true;
         } catch (embErr) {
             logger.warn('Failed to generate embeddings for document', { 
@@ -471,11 +525,12 @@ router.post('/:kbId/documents/text', requireServerAuth, async (req, res) => {
         try {
             const chunks = splitTextIntoChunks(content);
             const embeddings = await generateEmbeddings(chunks);
-            await updateDocumentEmbeddings(kbId, result.documentId, embeddings);
+            await updateDocumentEmbeddings(kbId, result.documentId, embeddings, result.chunkIds);
             result.hasEmbedding = true;
         } catch (embErr) {
             logger.warn('Failed to generate embeddings', { error: embErr.message });
             result.hasEmbedding = false;
+            result.embeddingError = embErr.message;
         }
 
         res.status(200).json({ Status: 'Success', data: result });
@@ -522,11 +577,12 @@ router.put('/:kbId/documents/:documentId', requireServerAuth, async (req, res) =
             try {
                 const chunks = splitTextIntoChunks(content);
                 const embeddings = await generateEmbeddings(chunks);
-                await updateDocumentEmbeddings(kbId, documentId, embeddings);
+                await updateDocumentEmbeddings(kbId, documentId, embeddings, result.chunkIds);
                 result.hasEmbedding = true;
             } catch (embErr) {
                 logger.warn('Failed to regenerate embeddings', { error: embErr.message });
                 result.hasEmbedding = false;
+                result.embeddingError = embErr.message;
             }
         }
 
@@ -558,51 +614,17 @@ router.delete('/:kbId/documents/:documentId', requireServerAuth, async (req, res
 });
 
 /**
- * Regenerate embeddings for documents missing them
+ * Regenerate embeddings for documents missing them (or embedded with another model)
  * POST /KB/:kbId/regenerate-embeddings
  */
 router.post('/:kbId/regenerate-embeddings', requireServerAuth, async (req, res) => {
     try {
         const { kbId } = req.params;
-        
-        const docsMissing = await getDocumentsMissingEmbeddings(kbId);
-        if (docsMissing.length === 0) {
+        const { processed, failed, total } = await regenerateEmbeddings(kbId, generateEmbeddings);
+        if (total === 0) {
             return res.json({ Status: 'Success', message: 'All documents have embeddings', processed: 0 });
         }
-
-        // Group by documentId
-        const byDoc = {};
-        for (const doc of docsMissing) {
-            if (!byDoc[doc.documentId]) {
-                byDoc[doc.documentId] = [];
-            }
-            byDoc[doc.documentId].push(doc);
-        }
-
-        let processed = 0;
-        let failed = 0;
-
-        for (const [documentId, chunks] of Object.entries(byDoc)) {
-            try {
-                // Sort chunks by index
-                chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
-                const contents = chunks.map(c => c.content);
-                
-                const embeddings = await generateEmbeddings(contents);
-                await updateDocumentEmbeddings(kbId, documentId, embeddings);
-                processed++;
-            } catch (err) {
-                logger.warn('Failed to regenerate embeddings for document', { documentId, error: err.message });
-                failed++;
-            }
-        }
-
-        res.json({ 
-            Status: 'Success', 
-            processed, 
-            failed,
-            total: Object.keys(byDoc).length 
-        });
+        res.json({ Status: 'Success', processed, failed, total });
     } catch (err) {
         logger.error('Failed to regenerate embeddings', { error: err.message });
         res.status(500).json({ Status: 'Error', Error: err.message });
@@ -636,20 +658,7 @@ router.post('/:kbId/search', requireServerAuth, async (req, res) => {
         
         logger.debug('KB found for search', { kbId, kbName: kb.name, shorterAnswers: kb.shorterAnswers });
 
-        // Generate embedding for query
-        let results;
-        try {
-            logger.debug('Generating embedding for search query');
-            const [queryEmbedding] = await generateEmbeddings(query);
-            logger.debug('Performing vector search', { kbId, embeddingLength: queryEmbedding?.length });
-            results = await vectorSearch(kbId, queryEmbedding, limit);
-            logger.info('Vector search completed', { kbId, resultCount: results.length });
-        } catch (embErr) {
-            // Fallback to text search
-            logger.warn('Vector search failed, using text search', { error: embErr.message });
-            results = await textSearch(kbId, query, limit);
-            logger.info('Text search fallback completed', { kbId, resultCount: results.length });
-        }
+        const results = await searchKB(kbId, query, limit);
 
         // Apply shorter answers if enabled
         const shouldUseShorterAnswers = useShorterAnswers !== undefined ? useShorterAnswers : kb.shorterAnswers;
@@ -683,12 +692,35 @@ router.post('/:kbId/search', requireServerAuth, async (req, res) => {
 });
 
 /**
+ * Vector search with text-search fallback. The fallback runs when the vector path
+ * throws (no API key, provider down) AND when it finds nothing: a KB whose documents
+ * all failed to embed, or were embedded with another model, used to answer [].
+ */
+async function searchKB(kbId, query, limit) {
+    let results = [];
+    try {
+        logger.debug('searchKB: Generating query embedding', { kbId, queryLength: query.length });
+        const [queryEmbedding] = await generateEmbeddings(query);
+        logger.debug('searchKB: Embedding generated, performing vector search', { kbId, embeddingDimensions: queryEmbedding?.length });
+        results = await vectorSearch(kbId, queryEmbedding, limit);
+        logger.info('searchKB: Vector search completed', { kbId, resultCount: results.length });
+    } catch (embErr) {
+        logger.warn('Vector search failed, using text search', { kbId, error: embErr.message });
+    }
+    if (results.length === 0) {
+        results = await textSearch(kbId, query, limit);
+        logger.info('searchKB: Text search fallback completed', { kbId, resultCount: results.length });
+    }
+    return results;
+}
+
+/**
  * Internal search endpoint for AI Chat tool integration
  * This bypasses auth for internal use
  */
 async function internalKBSearch(kbId, query, limit = 5) {
     logger.info('internalKBSearch called', { kbId, query: query?.substring(0, 100), limit });
-    
+
     const kb = await getKB(kbId);
     if (!kb) {
         logger.debug('internalKBSearch: KB not found', { kbId });
@@ -696,18 +728,7 @@ async function internalKBSearch(kbId, query, limit = 5) {
     }
     logger.debug('internalKBSearch: KB found', { kbId, kbName: kb.name, shorterAnswers: kb.shorterAnswers });
 
-    let results;
-    try {
-        logger.debug('internalKBSearch: Generating query embedding', { kbId, queryLength: query.length });
-        const [queryEmbedding] = await generateEmbeddings(query);
-        logger.debug('internalKBSearch: Embedding generated, performing vector search', { kbId, embeddingDimensions: queryEmbedding?.length });
-        results = await vectorSearch(kbId, queryEmbedding, limit);
-        logger.info('internalKBSearch: Vector search completed', { kbId, resultCount: results.length });
-    } catch (embErr) {
-        logger.warn('Vector search failed, using text search', { kbId, error: embErr.message });
-        results = await textSearch(kbId, query, limit);
-        logger.info('internalKBSearch: Text search fallback completed', { kbId, resultCount: results.length });
-    }
+    const results = await searchKB(kbId, query, limit);
 
     if (kb.shorterAnswers && results.length > 0) {
         logger.debug('internalKBSearch: Extracting shorter answers', { kbId, extractModel: kb.extractModel });
@@ -783,4 +804,6 @@ async function listOpenAIModels() {
 module.exports = router;
 module.exports.internalKBSearch = internalKBSearch;
 module.exports.generateEmbeddings = generateEmbeddings;
+module.exports.extractTextFromFile = extractTextFromFile;
+module.exports.batchTexts = batchTexts; // for test-media.js
 module.exports.listOpenAIModels = listOpenAIModels;

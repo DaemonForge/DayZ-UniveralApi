@@ -4,8 +4,12 @@
  */
 
 const LOG_PREFIX = '[KBRenderer]';
-const MAX_CHAR_RECOMMEND = 16000;
-const MAX_CHAR_REQUIRED = 22000;
+// Mirror RECOMMENDED_CHUNK_SIZE / MAX_CHUNK_SIZE in models/kb.js
+const MAX_CHAR_RECOMMEND = 6000;
+const MAX_CHAR_REQUIRED = 8000;
+// Read as text in the renderer; anything else (pdf, docx) is sent as bytes so the main
+// process can extract the text (FileReader.readAsText on a PDF yields mojibake).
+const TEXT_FILE_TYPES = ['txt', 'md', 'xml', 'json'];
 
 let editor = null;
 let currentKB = null;
@@ -140,10 +144,10 @@ function renderKBList(filter = '') {
     });
 }
 
+// Covers attribute positions too: textContent->innerHTML left quotes unescaped.
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (text === undefined || text === null) return '';
+    return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // KB Operations
@@ -186,7 +190,7 @@ async function selectKB(kbId) {
             elements.kbDescription.textContent = currentKB.description || '';
             elements.docCount.textContent = currentKB.documentCount || 0;
             elements.shorterAnswersStatus.textContent = currentKB.shorterAnswers ? 'On' : 'Off';
-            elements.extractModel.textContent = currentKB.extractModel || 'gpt-5-mini';
+            elements.extractModel.textContent = currentKB.extractModel || 'default';
 
             await loadDocuments();
             showPanel('kb');
@@ -205,7 +209,7 @@ async function createKB() {
     const name = document.getElementById('newKBName').value.trim();
     const description = document.getElementById('newKBDesc').value.trim();
     const shorterAnswers = document.getElementById('newKBShorterAnswers').checked;
-    const extractModel = document.getElementById('newKBExtractModel').value.trim() || 'gpt-5-mini';
+    const extractModel = document.getElementById('newKBExtractModel').value.trim(); // '' = service default
 
     if (!kbId || !name) {
         showToast('KB ID and Name are required', 'error');
@@ -360,14 +364,14 @@ function renderDocumentsList() {
         
         // Show edit button for editable types, re-upload button for others
         const actionButton = isEditable
-            ? `<button class="btn small" data-action="edit" data-id="${doc.documentId}" title="Edit">✏️</button>`
-            : `<button class="btn small" data-action="reupload" data-id="${doc.documentId}" title="Re-upload to replace">📤</button>`;
+            ? `<button class="btn small" data-action="edit" data-id="${escapeHtml(doc.documentId)}" title="Edit">✏️</button>`
+            : `<button class="btn small" data-action="reupload" data-id="${escapeHtml(doc.documentId)}" title="Re-upload to replace">📤</button>`;
 
         item.innerHTML = `
             <div class="doc-info">
                 <div class="doc-name">${escapeHtml(doc.name)} ${embeddingStatus}</div>
                 <div class="doc-meta">
-                    <span class="doc-type">${fileType}</span>
+                    <span class="doc-type">${escapeHtml(fileType)}</span>
                     <span class="doc-size">${formatCharCount(doc.charCount)} chars</span>
                     ${doc.chunks > 1 ? `<span class="doc-chunks">${doc.chunks} chunks</span>` : ''}
                 </div>
@@ -375,7 +379,7 @@ function renderDocumentsList() {
             </div>
             <div class="doc-actions">
                 ${actionButton}
-                <button class="btn small danger" data-action="delete" data-id="${doc.documentId}" title="Delete">🗑️</button>
+                <button class="btn small danger" data-action="delete" data-id="${escapeHtml(doc.documentId)}" title="Delete">🗑️</button>
             </div>
         `;
 
@@ -580,24 +584,25 @@ async function uploadDocument() {
     const oldDocId = isReupload ? pendingDelete.data.documentId : null;
 
     try {
-        // If re-uploading, delete the old document first
-        if (isReupload && oldDocId) {
-            await bridge.deleteDocument(currentKB.kbId, oldDocId);
-        }
-        
-        // Read file content
-        const content = await readFileAsText(file);
-        
         const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : 'txt';
-        
-        const result = await bridge.addDocument(currentKB.kbId, {
-            name,
-            content,
-            contextHint,
-            fileType: ext
-        });
+        const payload = { name, contextHint, fileType: ext, fileName: file.name };
+        if (TEXT_FILE_TYPES.includes(ext)) {
+            payload.content = await readFileAsText(file);
+        } else {
+            payload.bytes = new Uint8Array(await file.arrayBuffer());
+        }
+
+        const result = await bridge.addDocument(currentKB.kbId, payload);
 
         if (result.success) {
+            // Re-upload: remove the old document only now that the replacement is stored, so a
+            // textless PDF or a bad .docx cannot take the existing document down with it.
+            if (isReupload && oldDocId) {
+                const removed = await bridge.deleteDocument(currentKB.kbId, oldDocId);
+                if (!removed.success) {
+                    showToast('Uploaded, but the previous document could not be removed: ' + removed.error, 'error');
+                }
+            }
             hideModal('uploadDocModal');
             showToast(isReupload ? 'Document replaced successfully' : 'Document uploaded successfully', 'success');
             
@@ -610,10 +615,10 @@ async function uploadDocument() {
             await loadDocuments();
             await loadKBList();
 
-            // Show split info if applicable
-            if (result.splitInfo?.needsSplit) {
+            // Show split info if applicable (the IPC result carries addDocument's data directly)
+            if (result.data?.needsSplit) {
                 showToast(`Document was split into ${result.data.chunks} chunks for better search performance`, 'info');
-            } else if (result.splitInfo?.recommendSplit) {
+            } else if (result.data?.recommendSplit) {
                 showToast('Consider splitting large documents for better search results', 'info');
             }
         } else {
@@ -753,9 +758,9 @@ function setupEventListeners() {
         // Show/hide extract model dropdown based on shorter answers state
         document.getElementById('editExtractModelGroup').style.display = currentKB.shorterAnswers ? 'block' : 'none';
         
-        // Select the current model in the dropdown
+        // Select the current model in the dropdown ('' = service default)
         const dropdown = document.getElementById('editKBExtractModel');
-        const modelValue = currentKB.extractModel || 'gpt-5-mini';
+        const modelValue = currentKB.extractModel || '';
         for (let i = 0; i < dropdown.options.length; i++) {
             if (dropdown.options[i].value === modelValue) {
                 dropdown.selectedIndex = i;
@@ -872,21 +877,19 @@ async function loadAvailableModels() {
         if (result.success && result.models) {
             availableModels = result.models;
             log('Loaded models:', availableModels.length);
-            populateModelDropdowns();
         } else {
-            log('Failed to load models, using defaults');
-            // Use default model
-            availableModels = [{ id: 'gpt-5-mini', name: 'gpt-5-mini' }];
-            populateModelDropdowns();
+            log('Failed to load models, offering the service default only');
+            availableModels = [];
         }
     } catch (err) {
         logError('Failed to load models', err);
-        availableModels = [{ id: 'gpt-5-mini', name: 'gpt-5-mini' }];
-        populateModelDropdowns();
+        availableModels = [];
     }
+    populateModelDropdowns();
 }
 
-// Populate all model dropdowns with available models
+// Populate all model dropdowns with available models. The first entry is always the
+// service default (gpt-5-mini on OpenAI, the configured DefaultModel on a compatible provider).
 function populateModelDropdowns() {
     const dropdowns = [
         document.getElementById('newKBExtractModel'),
@@ -895,17 +898,15 @@ function populateModelDropdowns() {
 
     dropdowns.forEach(dropdown => {
         if (!dropdown) return;
-        
+
         const currentValue = dropdown.value;
         dropdown.innerHTML = '';
-        
-        availableModels.forEach(model => {
+
+        [{ id: '', name: 'Service default' }, ...availableModels].forEach(model => {
             const option = document.createElement('option');
             option.value = model.id;
             option.textContent = model.name;
-            if (model.id === currentValue || (currentValue === '' && model.id === 'gpt-5-mini')) {
-                option.selected = true;
-            }
+            option.selected = model.id === currentValue;
             dropdown.appendChild(option);
         });
     });
