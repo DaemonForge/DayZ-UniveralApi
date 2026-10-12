@@ -26,13 +26,24 @@ function getEmbeddingModel() {
     return aiConfig().EmbeddingModel || 'text-embedding-3-large';
 }
 
+// Per-request deadline. The SDK default is 600 s with 2 retries, which let one
+// hung call pin a chat's Pending placeholder far past the mod's poll budget
+// (90 s agent / 300 s handler). OpenAIApi.RequestTimeoutSeconds overrides it
+// for slow self-hosted providers (a CPU-bound Ollama can legitimately take minutes).
+function requestTimeoutMs() {
+    const s = Number(aiConfig().RequestTimeoutSeconds);
+    return s > 0 ? s * 1000 : 60000;
+}
+
 function createClient() {
     const cfg = aiConfig();
     return new OpenAI({
         // openai v6 throws on a missing/empty apiKey; compat providers
         // (Ollama, vLLM) often need none, so send a placeholder they ignore.
         apiKey: cfg.ApiKey || (cfg.BaseURL ? 'not-needed' : cfg.ApiKey),
-        ...(cfg.BaseURL ? { baseURL: cfg.BaseURL } : {})
+        ...(cfg.BaseURL ? { baseURL: cfg.BaseURL } : {}),
+        timeout: requestTimeoutMs(),
+        maxRetries: 1
     });
 }
 
@@ -45,9 +56,9 @@ function createClient() {
  * translates the request to Chat Completions and the completion back into
  * Responses output items, so callers don't need to know the difference.
  */
-async function createResponse(client, reqBody) {
+async function createResponse(client, reqBody, options = undefined) {
     if (!isCompatMode()) {
-        return client.responses.create(reqBody);
+        return client.responses.create(reqBody, options);
     }
 
     const messages = [];
@@ -93,7 +104,14 @@ async function createResponse(client, reqBody) {
             const content = Array.isArray(item.content)
                 ? item.content.map(c => c.text || '').join('')
                 : item.content;
-            messages.push({ role: item.role, content });
+            const last = messages[messages.length - 1];
+            // Strict chat templates (Mistral, some vLLM/Llama templates) reject two consecutive
+            // same-role messages; context items sit right before the user message, so merge them.
+            if (last && last.role === item.role && (item.role === 'user' || item.role === 'system') && typeof last.content === 'string' && typeof content === 'string') {
+                last.content += '\n\n' + content;
+            } else {
+                messages.push({ role: item.role, content });
+            }
         }
         // Other item types (e.g. reasoning) have no Chat Completions equivalent.
     }
@@ -111,6 +129,7 @@ async function createResponse(client, reqBody) {
             tool_choice: 'auto'
         } : {}),
         ...(reqBody.temperature !== undefined ? { temperature: reqBody.temperature } : {}),
+        ...(reqBody.parallel_tool_calls !== undefined ? { parallel_tool_calls: reqBody.parallel_tool_calls } : {}),
         // 'max_tokens' is the name every compat provider accepts
         ...(reqBody.max_output_tokens !== undefined ? { max_tokens: reqBody.max_output_tokens } : {})
         // reasoning and text.format are intentionally dropped: they are not
@@ -118,7 +137,7 @@ async function createResponse(client, reqBody) {
         // enforced by the schema system message + parse/retry loop in aiChat.
     };
 
-    const completion = await client.chat.completions.create(ccBody);
+    const completion = await client.chat.completions.create(ccBody, options);
     const msg = (completion.choices && completion.choices[0] && completion.choices[0].message) || {};
 
     // Message item goes before any function_call items so that when these
@@ -148,4 +167,4 @@ async function createResponse(client, reqBody) {
     };
 }
 
-module.exports = { createClient, createResponse, isCompatMode, getDefaultModel, getEmbeddingModel };
+module.exports = { createClient, createResponse, isCompatMode, getDefaultModel, getEmbeddingModel, requestTimeoutMs };

@@ -19,8 +19,8 @@ const CONFIG = {
     host: '127.0.1.1',
     port: 443,
     protocol: 'https',
-    // Get this from your config.json ServerAuthKeys
-    serverAuthToken: 's~VxS2mgjFvHN~grJDAEQLzcQI5G~cdxLEUNGu8sr516YEBA',
+    // Get this from your config.json ServerAuth (or pass --token); never commit a real key here
+    serverAuthToken: 'YOUR_SERVER_AUTH_TOKEN_HERE',
     kbId: null, // Set via --kb flag
     regenerateEmbeddings: false // Set via --regenerate flag
 };

@@ -1,8 +1,38 @@
 const { ObjectId } = require('mongodb');
 const { createLogger } = require('../utils');
 const { getDb } = require('./db');
-const { getDefaultModel } = require('../aiClient');
+const { getDefaultModel, requestTimeoutMs } = require('../aiClient');
 const logger = createLogger(global.logger, 'db.aiChat');
+
+// A Pending placeholder (message or summary) or an unanswered ToolCall older than
+// this belongs to a turn whose worker died mid-flight (restart, crash, Mongo outage
+// in the catch) or to a tool call the mod gave up on: it is swept to Error instead
+// of blocking the chat forever. Derived from the operator's request timeout so it
+// always exceeds the worst legitimate turn (timeout x 2 SDK attempts x 3 retries =
+// 6x), never below 5 minutes. Every final write is still a compare-and-set on
+// status "Pending", so a swept placeholder is never overwritten by a late result
+// (nobody is polling any more: the mod's poll budget is at most 300 s).
+function pendingTtlMs() {
+  return Math.max(5 * 60 * 1000, 6 * requestTimeoutMs());
+}
+// Statuses that make a chat "busy": a second Send (or a tool continuation) is not
+// admitted while one is present. The mod agent holds m_Sending through a whole tool
+// chain and expects exactly that.
+const IN_FLIGHT = ["Pending", "ToolCall"];
+// A ToolCall the mod never answers (agent died, MAX_TOOL_CALL_DEPTH, script error) is retired
+// sooner than a Pending reply: the mod answers tool calls in seconds, and while one stands
+// every Send on the chat gets Wait.
+const TOOLCALL_TTL_MS = 90 * 1000;
+
+// Stored-history cap per chat: MaxHistory only bounds what is REPLAYED to the
+// model; without a cap on what is STORED, a busy public NPC $push-es its way to
+// the 16 MB document limit and dies. Kept well above any MaxHistory so the
+// replay window and the Pending/ToolCall tail are never trimmed. $slice needs an
+// int32 integer: MaxHistory is validated at Create, but legacy documents may hold anything.
+function storedCap(maxHistory) {
+  const mh = Math.ceil(Number(maxHistory) || 0);
+  return Math.min(20000, Math.max(200, 2 * mh));
+}
 
 /**
  * Returns the Chats/ChatSummaries collections on the shared pooled connection.
@@ -110,15 +140,15 @@ async function getChat(ChatId) {
 }
 
 /**
- * Retrieves only a chat's access control (AllowedPlayers), not its messages.
+ * Retrieves only a chat's access control (AllowedPlayers) and MaxHistory, not its messages.
  * Used for permission checks where the full document is not needed.
  * @param {string} ChatId
- * @returns {Promise<{ AllowedPlayers?: string[] }|null>} - Projected doc, or null if not found.
+ * @returns {Promise<{ AllowedPlayers?: string[], MaxHistory?: number }|null>} - Projected doc, or null if not found.
  */
 async function getChatAccess(ChatId) {
   const { client, chats } = await getCollections();
   try {
-    const chat = await chats.findOne({ ChatId }, { projection: { AllowedPlayers: 1 } });
+    const chat = await chats.findOne({ ChatId }, { projection: { AllowedPlayers: 1, MaxHistory: 1 } });
     return chat;
   } catch (error) {
     logger.error(`Error getting chat access: ${error.message}`, { error });
@@ -151,38 +181,100 @@ async function setChatAccess(ChatId, AllowedPlayers) {
   }
 }
 
+function newMessage(role, content, status) {
+  return { MessageId: new ObjectId().toString(), role, content, status, timestamp: new Date() };
+}
+
 /**
  * Appends a new message to a chat session.
  * @param {string} ChatId
  * @param {string} role - "user" or "assistant"
  * @param {string} content - The message content.
  * @param {string} status - Initial status.
- * @returns {Promise<string>} - The generated MessageId.
+ * @param {number} [maxHistory] - The chat's MaxHistory, used to size the stored-history cap.
+ * @param {boolean} [exclusive] - When true the message is appended only if no Pending message
+ *   exists (the same gate as addUserTurn); returns null when blocked.
+ * @returns {Promise<string|null>} - The generated MessageId (null only when exclusive and blocked).
  */
-async function addMessageToChat(ChatId, role, content, status = "Success") {
+async function addMessageToChat(ChatId, role, content, status = "Success", maxHistory = 0, exclusive = false) {
   const { client, chats } = await getCollections();
   try {
     logger.info(`Adding a new message to chat ${ChatId}`, { role });
-    const MessageId = new ObjectId().toString();
-    const message = {
-      MessageId,
-      role,
-      content,
-      status,
-      timestamp: new Date()
-    };
+    const message = newMessage(role, content, status);
     const result = await chats.updateOne(
-      { ChatId },
-      { $push: { Messages: message }, $set: { lastUpdated: new Date() } }
+      { ChatId, ...(exclusive ? { "Messages.status": { $nin: IN_FLIGHT } } : {}) },
+      { $push: { Messages: { $each: [message], $slice: -storedCap(maxHistory) } }, $set: { lastUpdated: new Date() } }
     );
+    if (exclusive && result.matchedCount === 0) {
+      logger.debug(`Chat ${ChatId} has an in-flight message; exclusive add blocked`);
+      return null;
+    }
     if (result.modifiedCount > 0) {
-      logger.info(`Message added successfully with MessageId ${MessageId}`);
-      return MessageId;
+      logger.info(`Message added successfully with MessageId ${message.MessageId}`);
+      return message.MessageId;
     } else {
       throw new Error("Failed to add message");
     }
   } catch (error) {
     logger.error(`Error adding message: ${error.message}`, { error });
+    throw error;
+  } finally {
+    await client.close();
+  }
+}
+
+/**
+ * Starts a user turn: stores the user message AND the assistant's Pending
+ * placeholder in ONE conditional update, so two simultaneous sends can never
+ * both get in (the old read-then-two-pushes was a check-then-act race) and a
+ * failed second push can never orphan the user message. A chat with an in-flight
+ * message (Pending placeholder or an outstanding ToolCall) answers "blocked".
+ * In-flight messages older than pendingTtlMs() are swept to Error first, so a
+ * worker that died mid-turn or an abandoned tool call cannot block the chat forever.
+ * @param {string} ChatId
+ * @param {string} Message - The user's text (already validated by the controller).
+ * @param {number} maxHistory - The chat's MaxHistory, used to size the stored-history cap.
+ * @returns {Promise<{ ok: true, userMessageId: string, assistantMessageId: string }
+ *                  | { ok: false, notFound?: boolean, pendingMessageId?: string }>}
+ */
+async function addUserTurn(ChatId, Message, maxHistory = 0) {
+  const { client, chats } = await getCollections();
+  try {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - pendingTtlMs());
+    const toolCutoff = new Date(now.getTime() - TOOLCALL_TTL_MS);
+    // Also retires ToolCalls the mod never answered, dropping the turn (tools/context) they carried.
+    const stale = { $or: [
+      { status: "Pending", timestamp: { $lte: cutoff } },
+      { status: "ToolCall", timestamp: { $lte: toolCutoff } }
+    ] };
+    await chats.updateOne(
+      { ChatId, Messages: { $elemMatch: stale } },
+      {
+        $set: { "Messages.$[m].status": "Error", "Messages.$[m].content": "Timed out", "Messages.$[m].timestamp": now },
+        $unset: { "Messages.$[m].turn": "" }
+      },
+      { arrayFilters: [{ $or: [
+        { "m.status": "Pending", "m.timestamp": { $lte: cutoff } },
+        { "m.status": "ToolCall", "m.timestamp": { $lte: toolCutoff } }
+      ] }] }
+    );
+    const userMsg = newMessage("user", Message, "Success");
+    const placeholder = newMessage("assistant", "", "Pending");
+    const result = await chats.updateOne(
+      // 'Messages.status' $nin on an array path = "no element is in flight"
+      { ChatId, "Messages.status": { $nin: IN_FLIGHT } },
+      { $push: { Messages: { $each: [userMsg, placeholder], $slice: -storedCap(maxHistory) } }, $set: { lastUpdated: now } }
+    );
+    if (result.matchedCount > 0) {
+      logger.info(`User turn added to chat ${ChatId}`, { userMessageId: userMsg.MessageId, assistantMessageId: placeholder.MessageId });
+      return { ok: true, userMessageId: userMsg.MessageId, assistantMessageId: placeholder.MessageId };
+    }
+    const blocked = await chats.findOne({ ChatId }, { projection: { Messages: { $elemMatch: { status: { $in: IN_FLIGHT } } } } });
+    if (!blocked) return { ok: false, notFound: true };
+    return { ok: false, pendingMessageId: (blocked.Messages && blocked.Messages[0] && blocked.Messages[0].MessageId) || "" };
+  } catch (error) {
+    logger.error(`Error adding user turn: ${error.message}`, { error });
     throw error;
   } finally {
     await client.close();
@@ -196,9 +288,11 @@ async function addMessageToChat(ChatId, role, content, status = "Success") {
  * @param {string} MessageId
  * @param {string} status - New status.
  * @param {string|null} content - Optional new content.
+ * @param {string|null} expectStatus - When set, only transitions a message currently in this
+ *   status (compare-and-set), so two concurrent ToolResult submits cannot both continue the chat.
  * @returns {Promise<boolean>}
  */
-async function updateMessageStatus(ChatId, MessageId, status, content = null) {
+async function updateMessageStatus(ChatId, MessageId, status, content = null, expectStatus = null) {
   const { client, chats } = await getCollections();
   try {
     logger.info(`Updating message status for MessageId ${MessageId} in ChatId ${ChatId}`, { status });
@@ -210,7 +304,7 @@ async function updateMessageStatus(ChatId, MessageId, status, content = null) {
     };
     if (content !== null) updateFields["Messages.$.content"] = content;
     const result = await chats.updateOne(
-      { ChatId, "Messages.MessageId": MessageId },
+      { ChatId, Messages: { $elemMatch: { MessageId, ...(expectStatus ? { status: expectStatus } : {}) } } },
       { $set: updateFields }
     );
     if (result.modifiedCount > 0) {
@@ -239,14 +333,14 @@ async function getMessageById(MessageId) {
     logger.info(`Retrieving message with MessageId ${MessageId}`);
     const chat = await chats.findOne(
       { "Messages.MessageId": MessageId },
-      { projection: { ChatId: 1, AllowedPlayers: 1, "Messages.$": 1 } }
+      { projection: { ChatId: 1, AllowedPlayers: 1, MaxHistory: 1, "Messages.$": 1 } }
     );
     if (!chat || !chat.Messages || chat.Messages.length === 0) {
       logger.warn(`Message not found for MessageId ${MessageId}`);
       return null;
     }
     logger.info(`Message retrieved for MessageId ${MessageId}`);
-    return { ChatId: chat.ChatId, message: chat.Messages[0], AllowedPlayers: chat.AllowedPlayers };
+    return { ChatId: chat.ChatId, message: chat.Messages[0], AllowedPlayers: chat.AllowedPlayers, MaxHistory: chat.MaxHistory };
   } catch (error) {
     logger.error(`Error retrieving message: ${error.message}`, { error });
     throw error;
@@ -278,7 +372,7 @@ async function getChatHistory(ChatId) {
 /**
  * Resets a chat session by clearing its Messages.
  * @param {string} ChatId
- * @returns {Promise<boolean>}
+ * @returns {Promise<boolean>} - False only when the chat does not exist.
  */
 async function resetChat(ChatId) {
   const { client, chats } = await getCollections();
@@ -288,11 +382,11 @@ async function resetChat(ChatId) {
       { ChatId },
       { $set: { Messages: [], Summary: "", lastUpdated: new Date() } }
     );
-    if (result.modifiedCount > 0) {
+    if (result.matchedCount > 0) {
       logger.info(`Chat reset successfully for ChatId ${ChatId}`);
       return true;
     } else {
-      logger.warn(`Chat reset did not modify any document for ChatId ${ChatId}`);
+      logger.warn(`Chat reset found no document for ChatId ${ChatId}`);
       return false;
     }
   } catch (error) {
@@ -333,20 +427,23 @@ async function deleteChat(ChatId) {
 
 /**
  * Saves a summary to an existing chat session.
- * This function updates the chat document by adding or updating the 'summary' field.
+ * summaryUpdated is set to the chat's lastUpdated AS OF THE SNAPSHOT that was
+ * summarised (not "now"), and lastUpdated is left alone: a message that arrived
+ * while the model was summarising keeps lastUpdated ahead of summaryUpdated, so
+ * the next Summarize regenerates instead of serving the stale summary as fresh.
  *
  * @param {string} ChatId - The unique identifier of the chat session.
- * @param {string} summary - The summary text to be saved.
+ * @param {string} Summary - The summary text to be saved.
+ * @param {Date} snapshotLastUpdated - chat.lastUpdated captured when the transcript was read.
  * @returns {Promise<boolean>} - Returns true if the update was successful.
  */
-async function saveChatSummary(ChatId, Summary) {
+async function saveChatSummary(ChatId, Summary, snapshotLastUpdated) {
   const { client, chats } = await getCollections();
   try {
     logger.info(`Saving chat summary for ChatId ${ChatId}`);
-    const date = new Date();
     const result = await chats.updateOne(
       { ChatId },
-      { $set: { Summary, lastUpdated: date, summaryUpdated: date } }
+      { $set: { Summary, summaryUpdated: snapshotLastUpdated || new Date() } }
     );
     if (result.modifiedCount > 0) {
       logger.info(`Chat summary saved for ChatId ${ChatId}`);
@@ -388,29 +485,43 @@ async function updateChatSummaryStatus(SummaryId, Status, Summary) {
 }
 
 /**
- * Creates a new chat summary record with status "Pending".
+ * Claims the one in-flight summary slot of a chat/thread: returns the existing
+ * Pending record when a summary is already being generated, otherwise inserts a
+ * new "Pending" record. Repeated Summarize calls (any player on a public chat)
+ * used to insert a record and start another full-transcript o3-mini call each.
+ * The pre-check covers sequential spam; truly simultaneous calls are serialised
+ * by the unique partial index { ChatId } on Status:"Pending" (EnsureIndexes),
+ * whose duplicate-key error is turned into "existing" here.
+ * Pending records older than pendingTtlMs() (crashed worker) are retired first.
  * @param {string} ChatId - The chat/thread session identifier the summary belongs to.
  * @param {string|null} Mod - Owning mod, copied from the parent chat/thread so summaries
  *   can be purged per-mod without depending on the parent still existing.
- * @returns {Promise<{ SummaryId: string }>}
+ * @returns {Promise<{ SummaryId: string, existing: boolean }>}
  */
 async function createChatSummary(ChatId, Mod = null) {
   const { client, chatSummaries } = await getCollections();
   try {
     logger.info(`Creating chat summary for ChatId ${ChatId}`);
-    const summaryData = {
-      ChatId,
-      Mod: Mod || null,
-      Status: "Pending",
-      Summary: "",
-      createdAt: new Date(),
-      lastUpdated: new Date()
-    };
-    const result = await chatSummaries.insertOne(summaryData);
-    const SummaryId = result.insertedId.toString();
-    await chatSummaries.updateOne({ _id: result.insertedId }, { $set: { SummaryId } });
+    const pendingFilter = { ChatId, Status: "Pending" };
+    await chatSummaries.updateMany(
+      { ...pendingFilter, createdAt: { $lte: new Date(Date.now() - pendingTtlMs()) } },
+      { $set: { Status: "Error", Summary: "Timed out" } }
+    );
+    const inFlight = await chatSummaries.findOne(pendingFilter, { projection: { SummaryId: 1 } });
+    if (inFlight) return { SummaryId: inFlight.SummaryId, existing: true };
+    const _id = new ObjectId();
+    const SummaryId = _id.toString();
+    try {
+      await chatSummaries.insertOne({ _id, SummaryId, ChatId, Mod: Mod || null, Status: "Pending", Summary: "", createdAt: new Date(), lastUpdated: new Date() });
+    } catch (e) {
+      if (e.code !== 11000) throw e; // anything but the unique partial index
+      const winner = await chatSummaries.findOne(pendingFilter, { projection: { SummaryId: 1 } });
+      if (!winner) throw e;
+      logger.debug(`Concurrent summary already in flight for ChatId ${ChatId}`, { SummaryId: winner.SummaryId });
+      return { SummaryId: winner.SummaryId, existing: true };
+    }
     logger.info(`Chat summary created with SummaryId ${SummaryId}`);
-    return { SummaryId };
+    return { SummaryId, existing: false };
   } catch (error) {
     logger.error(`Error creating chat summary: ${error.message}`, { error });
     throw error;
@@ -440,25 +551,35 @@ async function getSummaryById(SummaryId) {
 }
 
 /**
- * Updates a message with tool call information.
+ * Marks a placeholder as waiting for the mod to run a tool: status "ToolCall",
+ * the model's text so far, the tool call itself, and the turn it belongs to.
+ * The turn ({ tools, context } as sent with the original Send) is persisted so
+ * the ToolResult continuation can offer the same tools and game context again -
+ * without it, multi-step tool chains (GetPosition -> Teleport) were impossible.
  * @param {string} ChatId
  * @param {string} MessageId
- * @param {object} toolCall - The tool call info { id, name, arguments }
+ * @param {object} toolCall - { ToolCallId, ToolName, Arguments, P1..P5 }
+ * @param {string} content - Any assistant text that accompanied the call.
+ * @param {object} turn - { tools: OpenAI tool definitions, context: context message|null }
  * @returns {Promise<boolean>}
  */
-async function updateMessageWithToolCall(ChatId, MessageId, toolCall) {
+async function updateMessageWithToolCall(ChatId, MessageId, toolCall, content = "", turn = null) {
   const { client, chats } = await getCollections();
   try {
     logger.info(`Updating message with tool call for MessageId ${MessageId}`, { toolCall });
     const now = new Date();
     const result = await chats.updateOne(
-      { ChatId, "Messages.MessageId": MessageId },
-      { 
-        $set: { 
+      // compare-and-set: a placeholder the TTL sweep already retired must not come back to life
+      { ChatId, Messages: { $elemMatch: { MessageId, status: "Pending" } } },
+      {
+        $set: {
+          "Messages.$.status": "ToolCall",
+          "Messages.$.content": content,
           "Messages.$.toolCall": toolCall,
+          "Messages.$.turn": turn,
           "Messages.$.timestamp": now,
           lastUpdated: now
-        } 
+        }
       }
     );
     return result.modifiedCount > 0;
@@ -471,28 +592,30 @@ async function updateMessageWithToolCall(ChatId, MessageId, toolCall) {
 }
 
 /**
- * Gets a message with its tool call info.
+ * Hands a tool result to a ToolCall message: status "ToolResult", content = the
+ * result, and the persisted turn (tools/context) removed - it is only needed while
+ * the call is outstanding, and keeping it on every answered call grew the document
+ * by the Context size per tool round. Compare-and-set on status "ToolCall", so a
+ * duplicate submit racing this one returns false.
+ * @param {string} ChatId
  * @param {string} MessageId
- * @returns {Promise<{ ChatId: string, message: object } | null>}
+ * @param {string} Result
+ * @returns {Promise<boolean>}
  */
-async function getMessageWithToolCall(MessageId) {
+async function completeToolCall(ChatId, MessageId, Result) {
   const { client, chats } = await getCollections();
   try {
-    logger.info(`Retrieving message with tool call for MessageId ${MessageId}`);
-    const chat = await chats.findOne(
-      { "Messages.MessageId": MessageId },
-      { projection: { ChatId: 1, SystemMessage: 1, ResponseFormat: 1, JsonSchema: 1, Model: 1, MaxHistory: 1, AllowedPlayers: 1, Messages: 1 } }
+    const now = new Date();
+    const result = await chats.updateOne(
+      { ChatId, Messages: { $elemMatch: { MessageId, status: "ToolCall" } } },
+      {
+        $set: { "Messages.$.status": "ToolResult", "Messages.$.content": Result, "Messages.$.timestamp": now, lastUpdated: now },
+        $unset: { "Messages.$.turn": "" }
+      }
     );
-    if (!chat || !chat.Messages) {
-      return null;
-    }
-    const message = chat.Messages.find(m => m.MessageId === MessageId);
-    if (!message) {
-      return null;
-    }
-    return { chat, message };
+    return result.modifiedCount > 0;
   } catch (error) {
-    logger.error(`Error retrieving message with tool call: ${error.message}`, { error });
+    logger.error(`Error completing tool call: ${error.message}`, { error });
     throw error;
   } finally {
     await client.close();
@@ -500,6 +623,9 @@ async function getMessageWithToolCall(MessageId) {
 }
 
 module.exports = {
+  pendingTtlMs,
+  storedCap,
+  completeToolCall,
   createChatSummary,
   getSummaryById,
   updateChatSummaryStatus,
@@ -509,9 +635,9 @@ module.exports = {
   getChatAccess,
   setChatAccess,
   addMessageToChat,
+  addUserTurn,
   updateMessageStatus,
   updateMessageWithToolCall,
-  getMessageWithToolCall,
   getMessageById,
   getChatHistory,
   resetChat,

@@ -5,11 +5,21 @@
 const assert = require('assert');
 
 global.config = { OpenAIApi: { ApiKey: 'test', BaseURL: 'http://localhost:9999/v1', DefaultModel: 'my-model' } };
-const { createResponse, isCompatMode, getDefaultModel, getEmbeddingModel } = require('./aiClient');
+const { createClient, createResponse, isCompatMode, getDefaultModel, getEmbeddingModel } = require('./aiClient');
 
 assert.strictEqual(isCompatMode(), true);
 assert.strictEqual(getDefaultModel(), 'my-model');
 assert.strictEqual(getEmbeddingModel(), 'text-embedding-3-large');
+
+// 0) Per-request deadline: the SDK default (600 s, 2 retries) could pin a chat's Pending
+//    placeholder far past the mod's poll budget. Default 60 s, OpenAIApi.RequestTimeoutSeconds overrides.
+assert.strictEqual(createClient().timeout, 60000);
+assert.strictEqual(createClient().maxRetries, 1);
+global.config.OpenAIApi.RequestTimeoutSeconds = 300;
+assert.strictEqual(createClient().timeout, 300000);
+global.config.OpenAIApi.RequestTimeoutSeconds = 'nope';
+assert.strictEqual(createClient().timeout, 60000);
+delete global.config.OpenAIApi.RequestTimeoutSeconds;
 
 function mockClient(reply) {
     const captured = {};
