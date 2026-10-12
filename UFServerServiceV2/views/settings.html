@@ -40,7 +40,7 @@
     <details>
       <summary>Web Server</summary>
       <label for="IP" title="Enter a valid IP address (e.g., 0.0.0.0)">IP Address:</label>
-      <input type="text" id="IP" name="IP" pattern="^((25[0-5]|2[0-4]\d|[01]?\d\d?)(\.|$)){4}$" required>
+      <input type="text" id="IP" name="IP" pattern="^(((25[0-5]|2[0-4]\d|[01]?\d\d?)(\.|$)){4}|::|::1)$" required>
 
       <label for="Port" title="Enter a port number between 1 and 65535">Port:</label>
       <input type="number" id="Port" name="Port" min="1" max="65535" required>
@@ -235,6 +235,15 @@
         </label>
         <span>Enable Prompt Protection</span>
       </div>
+      <label for="OpenAIApi_RequestTimeoutSeconds" title="Seconds to wait for the AI provider before a request is abandoned">Request Timeout (seconds):</label>
+      <input type="number" id="OpenAIApi_RequestTimeoutSeconds" name="OpenAIApi_RequestTimeoutSeconds" min="1" max="600" required>
+      <div class="toggle-container">
+        <label title="Skip the startup connectivity check against the AI provider (use for providers that reject the models list call)" class="toggle-switch">
+          <input type="checkbox" id="OpenAIApi_SkipCheck" name="OpenAIApi_SkipCheck">
+          <span class="slider"></span>
+        </label>
+        <span>Skip Startup API Check</span>
+      </div>
     </details>
 
     <!-- Advanced -->
@@ -253,12 +262,6 @@
         </label>
         <span>Restrict Discord Sign Up</span>
       </div>
-          <label title="Check to restrict sign up for Discord users" class="toggle-switch">
-            <input type="checkbox" id="Discord_Restrict_Sign_Up" name="Discord_Restrict_Sign_Up">
-            <span class="slider"></span>
-          </label>
-          <span>Restrict Discord Sign Up</span>
-        </div>
         <label for="Restrict_Sign_Up_Countries" title="Enter country codes separated by commas (e.g., US, CA)">Restrict Sign Up Countries:</label>
         <input type="text" id="Restrict_Sign_Up_Countries" name="Restrict_Sign_Up_Countries">
       </fieldset>
@@ -274,12 +277,20 @@
         Check For New Version
       </label>
       <div class="toggle-container">
-        <label title="Check to automatically create indexes" class="toggle-switch">
-          <input type="checkbox" id="CreateIndexes" name="CreateIndexes">
+        <label title="Indexes are verified on every start; check this to skip that step (not recommended)" class="toggle-switch">
+          <input type="checkbox" id="SkipIndexCreation" name="SkipIndexCreation">
           <span class="slider"></span>
         </label>
-        <span>Create DB Indexes</span>
+        <span>Skip DB Index Creation On Startup</span>
       </div>
+      <label for="LogRetentionDays" title="Days to keep entries in the Logs collection. 0 keeps them forever.">Log Retention (days, 0 = forever):</label>
+      <input type="number" id="LogRetentionDays" name="LogRetentionDays" min="0" required>
+      <label for="MessageRetentionDays" title="Days to keep queued Messages. 0 keeps them forever.">Message Retention (days, 0 = forever):</label>
+      <input type="number" id="MessageRetentionDays" name="MessageRetentionDays" min="0" required>
+      <label for="ChatRetentionDays" title="Days to keep AI chat sessions. 0 keeps them forever.">AI Chat Retention (days, 0 = forever):</label>
+      <input type="number" id="ChatRetentionDays" name="ChatRetentionDays" min="0" required>
+      <label for="cpuCount" title="Worker processes for the headless service. 1 is required for the Discord bot and Let's Encrypt; 0 uses every core. Ignored by this desktop app.">Worker Processes (headless only, 0 = all cores):</label>
+      <input type="number" id="cpuCount" name="cpuCount" min="0" required>
     </details>
 
     <div class="action-buttons">

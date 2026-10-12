@@ -371,37 +371,46 @@ function renderLogs(logs) {
   }
 
   const searchTerm = elements.searchInput.value.trim().toLowerCase();
-  
+
   elements.logTableBody.innerHTML = logs.map(log => {
-    const timestamp = formatTimestamp(log.LoggedDateTime);
-    const level = (log.Level || log.level || 'info').toLowerCase();
-    const serverId = log.ServerId || '-';
-    const clientType = log.ClientType || '-';
-    const logType = log.Type || 'Unknown';
-    // Support both service logs (Message) and DayZ mod logs (Log field + context)
-    const message = log.Message || log.message || formatDayZLog(log);
-    // Convert ObjectId to string - handles both string and ObjectId object formats
-    const logId = typeof log._id === 'string' ? log._id : (log._id?.toString?.() || log._id?.$oid || String(log._id));
-    
-    // Highlight search matches
-    const displayMessage = searchTerm 
-      ? highlightText(message, searchTerm) 
-      : escapeHtml(message);
-    
-    return `
-      <tr data-log-id="${logId}">
-        <td class="timestamp">${timestamp}</td>
-        <td><span class="level-badge ${level}">${level}</span></td>
-        <td class="server-id">${escapeHtml(serverId)}</td>
-        <td><span class="source-badge ${clientType.toLowerCase()}">${clientType}</span></td>
-        <td><span class="type-badge">${escapeHtml(logType)}</span></td>
-        <td class="message-cell" title="${escapeHtml(message)}">${displayMessage}</td>
-        <td>
-          <button class="details-btn">View</button>
-        </td>
-      </tr>
-    `;
+    const { logId, cells } = buildLogRow(log, searchTerm);
+    return `<tr data-log-id="${escapeHtml(logId)}">${cells}</tr>`;
   }).join('');
+}
+
+// Log fields are written by clients (any player token can POST /Logger), so every value is
+// coerced to a string and escaped before it reaches innerHTML. A numeric Level used to throw
+// in toLowerCase() and blank the whole page; a Message with a quote broke out of title="...".
+function asText(v, fallback) {
+  if (v === undefined || v === null || v === '') return fallback;
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object') { try { return JSON.stringify(v); } catch (_) { return String(v); } }
+  return String(v);
+}
+
+function buildLogRow(log, searchTerm) {
+  const timestamp = formatTimestamp(log.LoggedDateTime);
+  const level = asText(log.Level ?? log.level, 'info').toLowerCase();
+  const serverId = asText(log.ServerId, '-');
+  const clientType = asText(log.ClientType, '-');
+  const logType = asText(log.Type, 'Unknown');
+  // Support both service logs (Message) and DayZ mod logs (Log field + context)
+  const message = asText(log.Message ?? log.message, '') || formatDayZLog(log);
+  // Convert ObjectId to string - handles both string and ObjectId object formats
+  const logId = typeof log._id === 'string' ? log._id : (log._id?.toString?.() || log._id?.$oid || String(log._id));
+  const displayMessage = searchTerm ? highlightText(message, searchTerm) : escapeHtml(message);
+  const cells = `
+    <td class="timestamp">${escapeHtml(timestamp)}</td>
+    <td><span class="level-badge ${escapeHtml(level)}">${escapeHtml(level)}</span></td>
+    <td class="server-id">${escapeHtml(serverId)}</td>
+    <td><span class="source-badge ${escapeHtml(clientType.toLowerCase())}">${escapeHtml(clientType)}</span></td>
+    <td><span class="type-badge">${escapeHtml(logType)}</span></td>
+    <td class="message-cell" title="${escapeHtml(message)}">${displayMessage}</td>
+    <td>
+      <button class="details-btn">View</button>
+    </td>
+  `;
+  return { logId, cells };
 }
 
 function prependLog(log) {
@@ -410,30 +419,11 @@ function prependLog(log) {
     elements.logTableBody.innerHTML = '';
   }
 
-  const timestamp = formatTimestamp(log.LoggedDateTime);
-  const level = (log.Level || log.level || 'info').toLowerCase();
-  const serverId = log.ServerId || '-';
-  const clientType = log.ClientType || '-';
-  const logType = log.Type || 'Unknown';
-  // Support both service logs (Message) and DayZ mod logs (Log field + context)
-  const message = log.Message || log.message || formatDayZLog(log);
-  // Convert ObjectId to string - handles both string and ObjectId object formats
-  const logId = typeof log._id === 'string' ? log._id : (log._id?.toString?.() || log._id?.$oid || String(log._id));
-
+  const { logId, cells } = buildLogRow(log, '');
   const tr = document.createElement('tr');
   tr.dataset.logId = logId;
-  tr.innerHTML = `
-    <td class="timestamp">${timestamp}</td>
-    <td><span class="level-badge ${level}">${level}</span></td>
-    <td class="server-id">${escapeHtml(serverId)}</td>
-    <td><span class="source-badge ${clientType.toLowerCase()}">${clientType}</span></td>
-    <td><span class="type-badge">${escapeHtml(logType)}</span></td>
-    <td class="message-cell" title="${escapeHtml(message)}">${escapeHtml(message)}</td>
-    <td>
-      <button class="details-btn">View</button>
-    </td>
-  `;
-  
+  tr.innerHTML = cells;
+
   // Add highlight animation
   tr.style.backgroundColor = 'rgba(14, 99, 156, 0.3)';
   elements.logTableBody.insertBefore(tr, elements.logTableBody.firstChild);
@@ -547,13 +537,14 @@ async function exportLogs() {
     
     // Create CSV
     const headers = ['Timestamp', 'Level', 'Server', 'Type', 'Message', 'ClientId'];
+    const csvCell = (v) => `"${asText(v, '').replace(/"/g, '""')}"`;
     const rows = result.logs.map(log => [
-      log.LoggedDateTime,
-      log.Level || log.level || '',
-      log.ServerId || '',
-      log.ClientType || '',
-      `"${(log.Message || log.message || '').replace(/"/g, '""')}"`,
-      log.ClientId || ''
+      csvCell(log.LoggedDateTime),
+      csvCell(log.Level ?? log.level),
+      csvCell(log.ServerId),
+      csvCell(log.ClientType),
+      csvCell(asText(log.Message ?? log.message, '') || formatDayZLog(log)),
+      csvCell(log.ClientId)
     ]);
     
     const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -607,11 +598,10 @@ function formatTimestamp(dateStr) {
   });
 }
 
+// Covers attribute positions too: textContent->innerHTML left quotes unescaped.
 function escapeHtml(text) {
-  if (!text) return '';
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
+  if (text === undefined || text === null) return '';
+  return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function highlightText(text, term) {
@@ -629,17 +619,17 @@ function escapeRegExp(string) {
 function formatDayZLog(log) {
   if (!log.Log) return '';
   
-  const parts = [log.Log];
-  
-  // Add context based on log type
-  if (log.GUID) parts.push(`Player: ${log.GUID.substring(0, 8)}...`);
-  if (log.Action) parts.push(`Action: ${log.Action}`);
-  if (log.Item) parts.push(`Item: ${log.Item}`);
-  if (log.Target) parts.push(`Target: ${log.Target}`);
-  if (log.KilledBy) parts.push(`By: ${log.KilledBy}`);
-  if (log.KilledByGUID) parts.push(`Killer: ${log.KilledByGUID.substring(0, 8)}...`);
-  if (log.Distance) parts.push(`Distance: ${log.Distance.toFixed(1)}m`);
-  if (log.Speed !== undefined && log.Speed !== null) parts.push(`Speed: ${log.Speed}`);
+  const parts = [asText(log.Log, '')];
+
+  // Add context based on log type (all client-supplied: coerce, never call string/number methods on raw values)
+  if (log.GUID) parts.push(`Player: ${asText(log.GUID, '').substring(0, 8)}...`);
+  if (log.Action) parts.push(`Action: ${asText(log.Action, '')}`);
+  if (log.Item) parts.push(`Item: ${asText(log.Item, '')}`);
+  if (log.Target) parts.push(`Target: ${asText(log.Target, '')}`);
+  if (log.KilledBy) parts.push(`By: ${asText(log.KilledBy, '')}`);
+  if (log.KilledByGUID) parts.push(`Killer: ${asText(log.KilledByGUID, '').substring(0, 8)}...`);
+  if (log.Distance && Number.isFinite(Number(log.Distance))) parts.push(`Distance: ${Number(log.Distance).toFixed(1)}m`);
+  if (log.Speed !== undefined && log.Speed !== null) parts.push(`Speed: ${asText(log.Speed, '')}`);
   if (log.InTransport) parts.push('(In Vehicle)');
   
   return parts.join(' | ');

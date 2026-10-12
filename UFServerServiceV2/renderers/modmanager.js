@@ -70,7 +70,7 @@ function renderModGrid(filter = '') {
   }
 
   const filtered = query
-    ? mods.filter(m => m.modName.toLowerCase().includes(query))
+    ? mods.filter(m => String(m.modName).toLowerCase().includes(query))
     : mods;
 
   if (filtered.length === 0) {
@@ -133,10 +133,11 @@ function renderModGrid(filter = '') {
   log('Rendered mod grid', { total: mods.length, filtered: filtered.length });
 }
 
+// Covers attribute positions too: textContent->innerHTML left quotes unescaped, so a mod named
+// a"b rendered data-mod="a" and the Delete button targeted mod "a".
 function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
+  if (text === undefined || text === null) return '';
+  return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function showModDetails(modName) {
@@ -155,7 +156,7 @@ function showModDetails(modName) {
     `)
     .join('');
 
-  resultsTitle.textContent = `📊 ${escapeHtml(modName)}`;
+  resultsTitle.textContent = `📊 ${modName}`; // textContent: no escaping (it showed &amp; literally)
   resultsContent.innerHTML = `
     <div class="mod-details-view">
       <div class="detail-total">
@@ -249,7 +250,7 @@ function showResultsModal(success, summary) {
           <h4>⚠️ Errors:</h4>
           ${summary.errors.map(err => `
             <div class="error-item">
-              <strong>${err.collection}:</strong> ${err.error}
+              <strong>${escapeHtml(err.collection)}:</strong> ${escapeHtml(err.error)}
             </div>
           `).join('')}
         </div>

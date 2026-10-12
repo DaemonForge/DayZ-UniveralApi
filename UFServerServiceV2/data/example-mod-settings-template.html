@@ -320,13 +320,29 @@
     }
 
     // ─── Read Form into Config ───
+    // Returns false (and shows why) when a value is out of range. Validate before saving: the
+    // mod reads these into typed Enforce fields (32-bit int), so an unchecked number input can
+    // store a value the mod cannot represent.
     function readForm() {
       if (!config) config = {};
-      config.maxFactions = parseInt(document.getElementById('maxFactions').value) || 4;
+      var maxFactions = parseInt(document.getElementById('maxFactions').value, 10);
+      if (!(maxFactions >= 2 && maxFactions <= 20)) {
+        showStatus('error', 'Max Factions must be a whole number between 2 and 20.');
+        return false;
+      }
+      config.maxFactions = maxFactions;
       config.pvpMode = document.getElementById('pvpMode').value;
       config.friendlyFire = document.getElementById('friendlyFire').checked;
       config.autoBalance = document.getElementById('autoBalance').checked;
       // factions are already in config.factions (managed via add/edit/remove)
+      return true;
+    }
+
+    // Save is only offered once the stored settings were read successfully: saving the defaults
+    // after a failed load would REPLACE the mod's real configuration with them.
+    function setEditable(editable) {
+      document.getElementById('saveBtn').disabled = !editable;
+      document.getElementById('addFactionBtn').disabled = !editable;
     }
 
     // ─── Faction CRUD ───
@@ -368,23 +384,31 @@
           // loadGlobal returns your saved config object directly (or null)
           config = data;
         } else {
-          // No data yet; use defaults
+          // No data yet (null); use defaults
           config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
           showStatus('info', 'No saved settings found. Using defaults.');
         }
         populateForm();
+        setEditable(true);
         showLoading(false);
       } catch (err) {
-        showStatus('error', 'Failed to load: ' + err.message);
-        config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-        populateForm();
+        // Load failed (database unreachable, request timed out): do NOT fall back to defaults.
+        // Keep Save disabled so a later click cannot overwrite the real settings; the operator
+        // can press "Reload from Database" once the service is reachable again.
+        config = null;
+        setEditable(false);
         showLoading(false);
+        showStatus('error', 'Failed to load: ' + err.message + ' - saving is disabled until a reload succeeds.');
       }
     }
 
     // ─── Save Settings ───
     async function saveSettings() {
-      readForm();
+      if (!config) {
+        showStatus('error', 'Nothing loaded yet - click "Reload from Database" first.');
+        return;
+      }
+      if (!readForm()) return;
       try {
         document.getElementById('saveBtn').disabled = true;
         await UF.saveGlobal(GLOBAL_NAME, config);

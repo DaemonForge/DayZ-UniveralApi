@@ -21,8 +21,22 @@
  */
 
 const { createLogger } = require('../utils');
-const { getDb } = require('./db');
+// Desktop Data Manager: whole-database scans and purges run on the maintenance pool.
+const { getMaintenanceDb: getDb } = require('./db');
 const logger = createLogger(global.logger, 'db.modData');
+
+// Never a mod, never listed, never deletable. The Players document's own fields (same set as
+// RESERVED_PLAYER_MOD in models/player.js: GUID/AUTH/Discord/Public/LastUpdate/_id) plus the
+// service's own Mod names. `data delete Discord` would otherwise $unset the Discord link from
+// EVERY player, and `GUID` would orphan every player document.
+const PLAYER_SYSTEM_FIELD = /^(GUID|AUTH|Discord|Public|LastUpdate|_id)$/i;
+const SYSTEM_MOD_NAMES = new Set(['System', 'system', 'SYSTEM', 'UniversalApiStatus', 'universalapistatus']);
+const PLAYERS_SUBDOC = 'Players (subdocuments)';
+const PLAYERS_PUBLIC = 'Players (Public)';
+
+function isSystemName(name) {
+  return PLAYER_SYSTEM_FIELD.test(name) || SYSTEM_MOD_NAMES.has(name);
+}
 
 /**
  * Scans all collections and returns a map of mod names with their data counts
@@ -31,23 +45,21 @@ const logger = createLogger(global.logger, 'db.modData');
 async function scanInstalledMods() {
   try {
     const db = await getDb();
-    
+
     if (!db) {
       throw new Error('Database connection not available');
     }
-    
-    const modMap = new Map();
 
-    // System/backend collections to exclude from mod management
-    const SYSTEM_MODS = new Set(['AUTH', 'auth', 'Auth', 'System', 'system', 'SYSTEM', 'UniversalApiStatus', 'universalapistatus']);
+    const modMap = new Map();
 
     // Helper to add or update mod counts
     const addModData = (modName, collection, count) => {
+      modName = String(modName);
       // Filter out system mods
-      if (SYSTEM_MODS.has(modName)) {
+      if (isSystemName(modName)) {
         return;
       }
-      
+
       if (!modMap.has(modName)) {
         modMap.set(modName, {
           modName: modName,
@@ -77,32 +89,36 @@ async function scanInstalledMods() {
       logger.warn('Failed to scan Objects collection', { error: err.message });
     }
 
-    // 2. Scan Players collection for nested mod data
+    // 2. Scan Players collection for nested mod data: one aggregation over every top-level key
+    // plus every key under Public (PublicSave stores at Public.<mod>). The old per-player findOne
+    // loop (N+1) also threw on the first player carrying AUTH, which every authenticated player
+    // has, so Players-only mods were never listed and could not be purged.
     try {
       const playersCollection = db.collection("Players");
-      const players = await playersCollection.find({}, { projection: { GUID: 1 } }).toArray();
-      
-      for (const player of players) {
-        // Each player document can have multiple mod subdocuments
-        const playerDoc = await playersCollection.findOne({ GUID: player.GUID });
-        if (playerDoc) {
-          // Iterate over all keys in the player document
-          for (const key of Object.keys(playerDoc)) {
-            // Skip system fields (these are not mod subdocuments)
-            if (key === '_id' || key === 'GUID' || key === 'LastUpdate' || key === 'Public') continue;
-            
-            // Count this as a player-mod subdocument entry
-            // Note: "Players" refers to subdocuments within player records, not full player documents
-            if (!modMap.has(key)) {
-              addModData(key, 'Players (subdocuments)', 0);
-            }
-            const modData = modMap.get(key);
-            modData.collections['Players (subdocuments)'] = (modData.collections['Players (subdocuments)'] || 0) + 1;
-            modData.totalDocuments += 1;
-          }
+      const keyCounts = await playersCollection.aggregate([
+        { $project: {
+          keys: { $concatArrays: [
+            { $map: { input: { $objectToArray: '$$ROOT' }, as: 'kv', in: '$$kv.k' } },
+            { $cond: [
+              { $eq: [{ $type: '$Public' }, 'object'] },
+              { $map: { input: { $objectToArray: '$Public' }, as: 'kv', in: { $concat: ['Public.', '$$kv.k'] } } },
+              []
+            ] }
+          ] }
+        } },
+        { $unwind: '$keys' },
+        { $group: { _id: '$keys', count: { $sum: 1 } } }
+      ]).toArray();
+
+      for (const { _id: key, count } of keyCounts) {
+        if (typeof key !== 'string') continue;
+        if (key.startsWith('Public.')) {
+          addModData(key.slice('Public.'.length), PLAYERS_PUBLIC, count);
+        } else {
+          addModData(key, PLAYERS_SUBDOC, count); // system fields are dropped by addModData
         }
       }
-      logger.debug(`Scanned Players: found ${players.length} player documents`);
+      logger.debug(`Scanned Players: found ${keyCounts.length} distinct keys`);
     } catch (err) {
       logger.warn('Failed to scan Players collection', { error: err.message });
     }
@@ -251,19 +267,13 @@ async function deleteModData(modName) {
       throw new Error('Mod name is required and must be a string');
     }
 
-    // System/backend fields to protect from deletion. GUID/LastUpdate/_id are the
-    // player-document identity fields scanInstalledMods() also treats as system:
-    // without them here, deleteModData('GUID') would $unset GUID from EVERY player
-    // via updateMany({}, ...), destroying all player lookups.
-    const SYSTEM_MODS = new Set([
-      'AUTH', 'auth', 'Auth', 'System', 'system', 'SYSTEM',
-      'UniversalApiStatus', 'universalapistatus',
-      'GUID', 'guid', 'LastUpdate', 'lastupdate', '_id',
-      'Public', 'public'
-    ]);
-
-    if (SYSTEM_MODS.has(modName)) {
-      throw new Error('Cannot delete system/backend data. AUTH, System, the Public data container, and player identity fields (GUID/LastUpdate) are protected.');
+    if (isSystemName(modName)) {
+      throw new Error('Cannot delete system/backend data. AUTH, Discord, System, the Public data container, and player identity fields (GUID/LastUpdate) are protected.');
+    }
+    // A dotted or $-prefixed name is a PATH to $unset (e.g. "Discord.id" would unlink every
+    // player); the scan never produces one, so refuse rather than guess.
+    if (/^\$|\./.test(modName)) {
+      throw new Error('Mod names containing "." or starting with "$" cannot be purged.');
     }
 
     const db = await getDb();
@@ -288,17 +298,22 @@ async function deleteModData(modName) {
       deleteSummary.errors.push({ collection: 'Objects', error: err.message });
     }
 
-    // 2. Delete from Players collection (CAREFUL - only remove the mod subdocument, not the entire player)
+    // 2. Delete from Players collection (CAREFUL - only remove the mod subdocument, not the entire
+    // player). Both homes: Players.<mod> (Save) and Players.Public.<mod> (PublicSave) - the latter
+    // used to survive a purge and the unauthenticated PublicLoad kept serving it.
     try {
       const playersCollection = db.collection("Players");
-      const updateSpec = { $unset: { [modName]: "" } };
-      const playersResult = await playersCollection.updateMany({}, updateSpec);
-      deleteSummary.collections['Players (subdocuments)'] = playersResult.modifiedCount;
+      const publicKey = `Public.${modName}`;
+      const playersResult = await playersCollection.updateMany(
+        { $or: [{ [modName]: { $exists: true } }, { [publicKey]: { $exists: true } }] },
+        { $unset: { [modName]: "", [publicKey]: "" } }
+      );
+      deleteSummary.collections[PLAYERS_SUBDOC] = playersResult.modifiedCount;
       deleteSummary.totalDeleted += playersResult.modifiedCount;
-      logger.debug(`Removed ${modName} subdocument from ${playersResult.modifiedCount} players`);
+      logger.debug(`Removed ${modName} / ${publicKey} from ${playersResult.modifiedCount} players`);
     } catch (err) {
       logger.error('Failed to delete from Players', { modName, error: err.message });
-      deleteSummary.errors.push({ collection: 'Players (subdocuments)', error: err.message });
+      deleteSummary.errors.push({ collection: PLAYERS_SUBDOC, error: err.message });
     }
 
     // 3. Delete from Messages collection

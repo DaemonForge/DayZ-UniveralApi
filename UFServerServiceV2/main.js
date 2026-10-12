@@ -4,8 +4,20 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const { exec } = require('child_process');
 const { Writable } = require('stream');
-const { readFileSync, writeFileSync, existsSync, mkdirSync } = require('fs');
+const { readFileSync, existsSync, mkdirSync } = require('fs');
 const net = require('net');
+const { mergeConfigForm, mongoProbeTarget } = require('./desktopHelpers');
+
+// Single instance: a second launch used to run a second full service (second Discord gateway
+// session, second cloudflared with the same token, second tray) because EADDRINUSE is only
+// logged under Electron. The second copy hands off to the first, which opens Settings.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+app.on('second-instance', () => {
+  if (app.isReady()) openSettingsWindow();
+});
 
 // Global variables – MUST be set before requiring tunnelManager (singleton reads SAVEPATH in constructor)
 global.SAVEPATH = `${app.getPath('userData')}/`;
@@ -175,14 +187,14 @@ function createLoggerStream(){
 function checkAndInstallMongoDB() {
   // 0. Check config for remote DB connection
   // If the user has configured a remote DB, we don't need to check for local installation.
+  let target = { host: '127.0.0.1', port: 27017 };
   try {
     const configPath = path.join(global.SAVEPATH, 'config.json');
     if (existsSync(configPath)) {
       const configData = JSON.parse(readFileSync(configPath, 'utf8'));
       if (configData.DBServer) {
-        // Check if DBServer is NOT localhost/127.0.0.1
-        const isLocal = configData.DBServer.includes('localhost') || configData.DBServer.includes('127.0.0.1');
-        if (!isLocal) {
+        target = mongoProbeTarget(configData.DBServer);
+        if (!target) {
           console.log('[Setup] Remote MongoDB configuration detected. Skipping local installation check.');
           return;
         }
@@ -193,16 +205,17 @@ function checkAndInstallMongoDB() {
     // Proceed with check if config read fails (safe default)
   }
 
-  // 1. First fast check: Is the default MongoDB port open?
+  // 1. First fast check: is the CONFIGURED local MongoDB port open? (It used to probe 27017
+  // regardless of DBServer, so a mongod on another port got the install prompt every launch.)
   const socket = new net.Socket();
   const cleanup = () => {
     if (socket) socket.destroy();
   };
 
   socket.setTimeout(500); // Fast timeout
-  
+
   socket.on('connect', () => {
-    console.log('[Setup] MongoDB detected running on port 27017.');
+    console.log(`[Setup] MongoDB detected running on port ${target.port}.`);
     cleanup();
     // It's running, so it's guaranteed installed. No further action needed.
     return;
@@ -218,7 +231,7 @@ function checkAndInstallMongoDB() {
     checkServiceAndWinget();
   });
 
-  socket.connect(27017, '127.0.0.1');
+  socket.connect(target.port, target.host);
 
   function checkServiceAndWinget() {
     // 2. Second fast check: Does the Windows Service exist?
@@ -354,32 +367,36 @@ function openLogsWindow() {
   });
 }
 
-function fetchAPIStatus(callback) {
-  const options = {
-    hostname: 'localhost',
-    port: global.config.Port,
-    path: '/Status?noLog=1',
-    method: 'GET',
-    rejectUnauthorized: false // ignore certificate errors (self-signed, etc.)
-  };
-
-  const req = https.request(options, res => {
-    let data = '';
-    res.on('data', chunk => { data += chunk; });
-    res.on('end', () => {
-      try {
-        const json = JSON.parse(data);
-        callback(null, json);
-      } catch (e) {
-        callback(e);
-      }
-    });
+// Tray health = the shared DB pool is alive + the HTTPS listener answers on loopback.
+// The old poll hit /Status every 15 s, which upserts Globals on every call (~5,760 writes a
+// day for a menu label), had no timeout (overlapping 30 s hangs when Mongo was down), and used
+// 'localhost', which Windows resolves to ::1 while the listener binds config.IP (0.0.0.0).
+function probeListener() {
+  return new Promise((resolve) => {
+    const ip = global.config?.IP;
+    const hostname = (!ip || ip === '0.0.0.0' || ip === '::') ? '127.0.0.1' : ip;
+    const req = https.request({
+      hostname,
+      port: global.config?.Port,
+      path: '/icon.png', // public static route: no auth, no DB, no log line
+      method: 'HEAD',
+      rejectUnauthorized: false, // self-signed local cert
+      // Under Let's Encrypt greenlock picks the certificate by SNI; an IP hostname sends none.
+      timeout: 5000
+    }, (res) => { res.resume(); resolve(res.statusCode < 500); });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', () => resolve(false));
+    req.end();
   });
+}
 
-  req.on('error', (err) => {
-    callback(err);
-  });
-  req.end();
+function probeDb() {
+  // getDb() pings the pool at most every 5 s and reconnects itself; serverSelectionTimeoutMS bounds it.
+  return require('./models/db').getDb().then(() => true, () => false);
+}
+
+function fetchAPIStatus() {
+  return Promise.all([probeListener(), probeDb()]).then(([listener, db]) => ({ listener, db }));
 }
 
 
@@ -492,21 +509,13 @@ function setInitialTrayMenu() {
  * Updates the tray context menu with the current API status.
  */
 function updateTrayMenu() {
-  fetchAPIStatus((err, statusData) => {
-    let apiStatusLabel = "Status: Starting Up";
-    let apiStatusEmoji = "❓";
-    let apiStatusSubLabel = "";
-    
-    // Process API status.
-    if (err || (statusData.Error !== "noerror" && statusData.Error !== "NoAuth")) {
-      apiStatusLabel = "Status: Error";
-      apiStatusEmoji = "⚠️";
-    } else {
-      apiStatusEmoji = (statusData.Status === "Success") ? "🟢" : "🔴";
-      apiStatusLabel = `Status: ${(statusData.Status === "Success") ? "Online" : statusData.Status} ${apiStatusEmoji}`;
-      apiStatusSubLabel = `V${statusData.Version}`;
-    }
-    
+  fetchAPIStatus().then(({ listener, db }) => {
+    const apiStatusSubLabel = `V${global.APIVERSION}`;
+    let apiStatusLabel;
+    if (listener && db) apiStatusLabel = "Status: Online 🟢";
+    else if (!listener && !db) apiStatusLabel = "Status: Error ⚠️";
+    else apiStatusLabel = listener ? "Status: Database Down 🔴" : "Status: Web Server Down 🔴";
+
     // Process Discord status.
     if (typeof global.DISCORDSTATUS === "undefined") {
       global.DISCORDSTATUS = "Disabled";
@@ -530,12 +539,12 @@ function updateTrayMenu() {
     }
     const discordStatusLabel = `Discord: ${global.DISCORDSTATUS} ${discordEmoji}`;
     
-    // Process OpenAI status.
+    // Process OpenAI status (in-process state; the old /Status round trip carried the same value).
     let openaiStatus = "Unknown";
     let openaiEmoji = "❓";
-    if (statusData && typeof statusData.OpenAI === 'string') {
-      openaiStatus = statusData.OpenAI;
-      switch (statusData.OpenAI) {
+    if (typeof global.OPENAISTATUS === 'string') {
+      openaiStatus = global.OPENAISTATUS;
+      switch (global.OPENAISTATUS) {
         case "Online":
           openaiEmoji = "🟢";
           break;
@@ -550,7 +559,7 @@ function updateTrayMenu() {
       }
     }
     const openaiStatusLabel = `OpenAI: ${openaiStatus} ${openaiEmoji}`;
-    
+
     // Process Tunnel status.
     const tunnelStatus = tunnelManager.getStatus();
     let tunnelAction = null;
@@ -560,7 +569,10 @@ function updateTrayMenu() {
     if (tunnelConfigured) {
       let tunnelLabel;
       const hasErrors = tunnelStatus.errors && tunnelStatus.errors.length > 0;
-      if (tunnelStatus.running) {
+      if (tunnelStatus.downloading) {
+        // No Start action mid-download: a second start() used to race the first into the same .tmp.
+        tunnelLabel = 'Tunnel: Downloading cloudflared ⏳';
+      } else if (tunnelStatus.running) {
         if (tunnelStatus.connectedAt) {
           tunnelLabel = 'Tunnel: Online 🟢';
         } else if (hasErrors) {
@@ -675,6 +687,8 @@ function updateTrayMenu() {
       }
     ]);
     tray.setContextMenu(contextMenu);
+  }).catch((err) => {
+    (global.logger || console).warn('[Tray] Failed to refresh tray menu', { error: err.message });
   });
 }
 
@@ -759,6 +773,13 @@ function openModSettingsWindow() {
   });
 
   modSettingsWindow.setMenu(null);
+  // The host page never navigates and templates live in blob: iframes: block everything else
+  // (a template could otherwise send its own frame to a remote page or pop a window).
+  modSettingsWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  modSettingsWindow.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && !String(event.url).startsWith('blob:')) event.preventDefault();
+  });
+  modSettingsWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   const msPath = path.join(__dirname, 'views', 'modSettings.html');
   const msUrl = pathToFileURL(msPath);
   msUrl.searchParams.set('ts', Date.now().toString());
@@ -914,7 +935,8 @@ ipcMain.handle('get-config', (event) => {
   } catch (err) {
     console.error("Error reading config:", err);
     if (global.config) {
-      return global.config;
+      // global.config is the configLoader module (it carries functions): IPC cannot clone it.
+      return JSON.parse(JSON.stringify(global.config));
     }
     return null;
   }
@@ -928,50 +950,38 @@ ipcMain.handle('save-config', (event, newConfig) => {
     if (!existsSync(configDir)) {
       mkdirSync(configDir, { recursive: true });
     }
+    // The form only carries the keys it shows: overlay them onto the config currently on disk
+    // (falling back to the in-memory copy if the file is unreadable) so AllowClientWrite,
+    // TrustProxyHeaders, RequestLimit*, Translate, ElevenLabs, OpenAIApi.SkipCheck, ... survive a
+    // Save instead of resetting to defaults or vanishing. This one handler also covers the
+    // renderer's auto-save after proxy registration.
+    const onDisk = loadConfigSync();
+    const merged = mergeConfigForm(Object.keys(onDisk).length ? onDisk : global.config, newConfig);
     // Normalize before persisting/applying so invariants the running process
     // relies on hold immediately (not just after a restart): ServerAuthLabels
     // parallel to ServerAuth (findLabelByAuthKey depends on this), numeric
     // ports/limits, and nested Discord/OpenAIApi/LetsEncypt defaults present.
     // ensureAuthToken defaults to false, so an existing ServerAuth is untouched.
-    const { normalizeConfig } = require('./configLoader');
-    const normalized = (typeof normalizeConfig === 'function') ? normalizeConfig(newConfig) : newConfig;
-    writeFileSync(configPath, JSON.stringify(normalized, null, 2));
-    global.config = normalized;
+    const { normalizeConfig, writeConfigAtomic } = require('./configLoader');
+    const normalized = normalizeConfig(merged);
+    writeConfigAtomic(normalized); // temp + rename: a reader never sees a half-written config.json
+    // In place: app.js exposes the configLoader object as global.config and modules read it at call time.
+    if (global.config && typeof global.config === 'object') Object.assign(global.config, normalized);
+    else global.config = normalized;
     return { success: true };
   } catch (err) {
     console.error("Error saving config:", err);
     return { success: false, error: err };
   }
 });
-ipcMain.on('force-close', () => {
-  // Remove the close event handler to avoid an infinite loop
-  if (settingsWindow) {
-    settingsWindow.removeAllListeners('close');
-    settingsWindow.close();
-  }
-  if (ConsoleWindow) {
-    ConsoleWindow.removeAllListeners('close');
-    ConsoleWindow.close();
-  }
-  if (globalsWindow) {
-    globalsWindow.removeAllListeners('close');
-    globalsWindow.close();
-  }
-  if (kbWindow) {
-    kbWindow.removeAllListeners('close');
-    kbWindow.close();
-  }
-  if (modManagerWindow) {
-    modManagerWindow.removeAllListeners('close');
-    modManagerWindow.close();
-  }
-  if (indexOptimizerWindow) {
-    indexOptimizerWindow.removeAllListeners('close');
-    indexOptimizerWindow.close();
-  }
-  if (modSettingsWindow) {
-    modSettingsWindow.removeAllListeners('close');
-    modSettingsWindow.close();
+ipcMain.on('force-close', (event) => {
+  // Close ONLY the window that asked (Settings). It used to close every tool window too,
+  // discarding unsaved Globals/KB/Mod Settings edits without a prompt. restart-app is the
+  // one path that tears everything down.
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (win && !win.isDestroyed()) {
+    win.removeAllListeners('close'); // drop the attempt-close interceptor to avoid an infinite loop
+    win.close();
   }
 });
 ipcMain.on('restart-app', () => {
@@ -1348,7 +1358,9 @@ ipcMain.handle('logs:getStats', async (event, filters = {}) => {
       { $match: matchQuery },
       {
         $group: {
-          _id: { $toLower: { $ifNull: ['$Level', '$level'] } },
+          // Level is client-written: $toLower on an object/array/bool value fails the whole
+          // aggregate (stats then show zeros), so convert leniently first.
+          _id: { $toLower: { $convert: { input: { $ifNull: ['$Level', '$level'] }, to: 'string', onError: 'other', onNull: 'info' } } },
           count: { $sum: 1 }
         }
       }
@@ -1500,19 +1512,24 @@ ipcMain.handle('kb:getDocument', async (event, payload) => {
 
 ipcMain.handle('kb:addDocument', async (event, payload) => {
   try {
-    const { kbId, name, content, contextHint, fileType } = payload || {};
-    if (!kbId || !name || !content) throw new Error('KB ID, name, and content are required.');
+    const { kbId, name, content, contextHint, fileType, bytes, fileName } = payload || {};
+    if (!kbId || !name || (!content && !bytes)) throw new Error('KB ID, name, and content are required.');
     const { addDocument, updateDocumentEmbeddings, splitTextIntoChunks } = getKBModel();
     const kbController = getKBController();
-    
+
+    // Binary uploads (pdf/docx) arrive as bytes; the renderer used to read them as text and
+    // stored mojibake. Extraction is the same code the /KB REST upload uses.
+    const text = bytes ? await kbController.extractTextFromFile(Buffer.from(bytes), fileName || name) : content;
+    if (!text || !String(text).trim()) throw new Error('No text content could be extracted from the file.');
+
     // Add the document
-    const result = await addDocument(kbId, name, content, contextHint || '', fileType || 'txt');
-    
-    // Generate embeddings
+    const result = await addDocument(kbId, name, text, contextHint || '', fileType || 'txt');
+
+    // Generate embeddings (addressed by chunk id so a concurrent edit cannot mis-assign them)
     try {
-      const chunks = splitTextIntoChunks(content);
+      const chunks = splitTextIntoChunks(text);
       const embeddings = await kbController.generateEmbeddings(chunks);
-      await updateDocumentEmbeddings(kbId, result.documentId, embeddings);
+      await updateDocumentEmbeddings(kbId, result.documentId, embeddings, result.chunkIds);
       result.hasEmbedding = true;
     } catch (embErr) {
       (global.logger || console).warn('[KBManager] Failed to generate embeddings', { error: embErr.message });
@@ -1549,7 +1566,7 @@ ipcMain.handle('kb:updateDocument', async (event, payload) => {
         });
         const chunks = splitTextIntoChunks(content);
         const embeddings = await kbController.generateEmbeddings(chunks);
-        await updateDocumentEmbeddings(kbId, documentId, embeddings);
+        await updateDocumentEmbeddings(kbId, documentId, embeddings, result.chunkIds);
         result.hasEmbedding = true;
         result.embeddingsGenerated = embeddings.length;
         (global.logger || console).info('[KBManager] Embeddings regenerated successfully', { 
@@ -1591,38 +1608,11 @@ ipcMain.handle('kb:deleteDocument', async (event, payload) => {
 ipcMain.handle('kb:regenerateEmbeddings', async (event, kbId) => {
   try {
     if (!kbId) throw new Error('KB ID is required.');
-    const { getDocumentsMissingEmbeddings, updateDocumentEmbeddings } = getKBModel();
-    const kbController = getKBController();
-    
-    const docsMissing = await getDocumentsMissingEmbeddings(kbId);
-    if (docsMissing.length === 0) {
-      return { success: true, processed: 0, message: 'All documents have embeddings' };
-    }
-
-    // Group by documentId
-    const byDoc = {};
-    for (const doc of docsMissing) {
-      if (!byDoc[doc.documentId]) byDoc[doc.documentId] = [];
-      byDoc[doc.documentId].push(doc);
-    }
-
-    let processed = 0;
-    let failed = 0;
-
-    for (const [documentId, chunks] of Object.entries(byDoc)) {
-      try {
-        chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
-        const contents = chunks.map(c => c.content);
-        const embeddings = await kbController.generateEmbeddings(contents);
-        await updateDocumentEmbeddings(kbId, documentId, embeddings);
-        processed++;
-      } catch (err) {
-        (global.logger || console).warn('[KBManager] Failed to regenerate embeddings for document', { documentId, error: err.message });
-        failed++;
-      }
-    }
-
-    return { success: true, processed, failed, total: Object.keys(byDoc).length };
+    // Same path as the REST route, the startup check and ensure-embeddings.js: it also
+    // re-embeds chunks produced by a different embedding model.
+    const { regenerateEmbeddings } = getKBModel();
+    const r = await regenerateEmbeddings(kbId, getKBController().generateEmbeddings);
+    return { success: true, ...r, ...(r.total === 0 ? { message: 'All documents have embeddings' } : {}) };
   } catch (err) {
     (global.logger || console).error('[KBManager] Failed to regenerate embeddings', { error: err.message });
     return { success: false, error: err.message };
@@ -1742,8 +1732,16 @@ function stopTunnelBeforeExit() {
 }
 
 // Cleanup on app exit
-app.on('will-quit', async () => {
-  // Stop cloudflared tunnel & update checks
+let quitCleanupStarted = false;
+app.on('will-quit', async (event) => {
+  // Electron does not wait for an async listener: anything after the first await is racy, so
+  // the cloudflared kill is dispatched synchronously first, the quit is held while the async
+  // cleanup runs (capped at 5 s), and app.exit() finishes it without re-emitting will-quit.
+  if (quitCleanupStarted) return;
+  quitCleanupStarted = true;
+  event.preventDefault();
+
+  // Stop cloudflared tunnel & update checks (the kill signal is sent synchronously inside stop())
   try {
     tunnelManager.stopUpdateChecks();
     tunnelManager.stop();
@@ -1751,13 +1749,22 @@ app.on('will-quit', async () => {
     (global.logger || console).warn('Error stopping tunnel on exit', { error: err.message });
   }
 
-  // Close the shared MongoDB connection pool
-  try {
-    const { closeDb } = require('./models/db');
-    await closeDb();
-  } catch (err) {
-    (global.logger || console).warn('Error closing MongoDB connection on exit', { error: err.message });
-  }
+  const cleanup = async () => {
+    // Flush module state (entropy pool etc.) registered via utils.onShutdown
+    try {
+      await require('./utils').runShutdownHooks();
+    } catch (_) { /* hooks log their own failures */ }
+
+    // Close the shared MongoDB connection pool
+    try {
+      const { closeDb } = require('./models/db');
+      await closeDb();
+    } catch (err) {
+      (global.logger || console).warn('Error closing MongoDB connection on exit', { error: err.message });
+    }
+  };
+  await Promise.race([cleanup(), new Promise((resolve) => setTimeout(resolve, 5000))]);
+  app.exit(0);
 });
 
 /**
@@ -1995,12 +2002,21 @@ async function renewProxyToken() {
     const res = await fetch(keepaliveUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subdomain: config.Proxy.subdomain, token: config.Proxy.token })
+      body: JSON.stringify({ subdomain: config.Proxy.subdomain, token: config.Proxy.token }),
+      signal: AbortSignal.timeout(15000)
     });
     if (res.ok) {
       global.logger.info("Proxy token renewed successfully.");
-      config.Proxy.lastRenew = new Date().toISOString();
-      writeFileSync(path.join(global.SAVEPATH, 'config.json'), JSON.stringify(config, null, 2));
+      // Re-read and patch ONLY Proxy.lastRenew: writing the pre-fetch snapshot back reverted any
+      // Settings save that landed during the fetch. Skip the write if the re-read failed
+      // (lastRenew is informational; nothing reads it).
+      const lastRenew = new Date().toISOString();
+      const fresh = loadConfigSync();
+      if (fresh.Proxy && fresh.Proxy.subdomain) {
+        fresh.Proxy = { ...fresh.Proxy, lastRenew };
+        require('./configLoader').writeConfigAtomic(fresh);
+      }
+      if (global.config && global.config.Proxy) global.config.Proxy.lastRenew = lastRenew;
     } else {
       const text = await res.text();
       global.logger.error("Failed to renew proxy token: " + text);

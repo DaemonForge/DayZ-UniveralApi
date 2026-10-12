@@ -390,8 +390,8 @@ function showError(container, message) {
     `;
 }
 
+// Covers attribute positions too (data-collection="..."): textContent->innerHTML left quotes unescaped.
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (text === undefined || text === null) return '';
+    return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }

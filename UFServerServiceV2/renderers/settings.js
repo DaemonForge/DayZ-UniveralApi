@@ -483,7 +483,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const cfg = config || {
       DBServer: "mongodb://localhost:27017",
       DB: "DayZ",
-      CreateIndexes: true,
       IP: "0.0.0.0",
       Port: 443,
       RateLimitWhiteList: ["127.0.0.1"],
@@ -532,9 +531,19 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     document.getElementById('DBServer').value = cfg.DBServer;
     document.getElementById('DB').value = cfg.DB;
-    document.getElementById('CreateIndexes').checked = cfg.CreateIndexes;
     document.getElementById('IP').value = cfg.IP;
     document.getElementById('Port').value = cfg.Port;
+
+    // Every checkbox/number the form submits MUST be loaded here, or a Save silently writes the
+    // unchecked/empty value: LogToFile and CheckForNewVersion were never loaded, so the first
+    // Save turned off file logging and version checks. Default-true flags use `!== false`.
+    document.getElementById('LogToFile').checked = cfg.LogToFile !== false;
+    document.getElementById('CheckForNewVersion').checked = cfg.CheckForNewVersion !== false;
+    document.getElementById('SkipIndexCreation').checked = cfg.SkipIndexCreation === true;
+    document.getElementById('LogRetentionDays').value = cfg.LogRetentionDays ?? 30;
+    document.getElementById('MessageRetentionDays').value = cfg.MessageRetentionDays ?? 0;
+    document.getElementById('ChatRetentionDays').value = cfg.ChatRetentionDays ?? 0;
+    document.getElementById('cpuCount').value = cfg.cpuCount ?? 1;
 
     const rateList = document.getElementById('rateLimitList');
     rateList.innerHTML = "";
@@ -593,10 +602,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('OpenAIApi_DefaultModel').value = cfg.OpenAIApi.DefaultModel || "";
     document.getElementById('OpenAIApi_EmbeddingModel').value = cfg.OpenAIApi.EmbeddingModel || "";
     document.getElementById('OpenAIApi_enablePromptProtection').checked = cfg.OpenAIApi.enablePromptProtection;
+    document.getElementById('OpenAIApi_RequestTimeoutSeconds').value = cfg.OpenAIApi.RequestTimeoutSeconds ?? 60;
+    document.getElementById('OpenAIApi_SkipCheck').checked = cfg.OpenAIApi.SkipCheck === true;
 
     // Populate Proxy configuration fields.
     if (cfg.Proxy) {
       document.getElementById('proxySubdomain').value = cfg.Proxy.subdomain || "";
+      document.getElementById('proxyToken').value = cfg.Proxy.token || ""; // submit sends it back; an empty value would wipe the token on disk
       if (cfg.Proxy.primaryDomain) {
         const dropdown = document.getElementById('proxyDomain');
         dropdown.innerHTML = "";
@@ -902,10 +914,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       certificate = document.getElementById('Certificate').value;
       certificateKey = document.getElementById('CertificateKey').value;
     }
+    // Only the keys this form shows. main.js merges them onto the config on disk, so anything
+    // the form does not know (AllowClientWrite, RequestLimit*, Translate, ...) is preserved.
+    const numberField = (id) => Number(document.getElementById(id).value);
     const newConfig = {
       DBServer: document.getElementById('DBServer').value,
       DB: document.getElementById('DB').value,
-      CreateIndexes: document.getElementById('CreateIndexes').checked,
+      SkipIndexCreation: document.getElementById('SkipIndexCreation').checked,
+      LogRetentionDays: numberField('LogRetentionDays'),
+      MessageRetentionDays: numberField('MessageRetentionDays'),
+      ChatRetentionDays: numberField('ChatRetentionDays'),
+      cpuCount: numberField('cpuCount'),
       IP: document.getElementById('IP').value,
       Port: Number(document.getElementById('Port').value),
       RateLimitWhiteList: Array.from(document.querySelectorAll('#rateLimitList input')).map(input => input.value),
@@ -932,7 +951,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         BaseURL: document.getElementById('OpenAIApi_BaseURL').value.trim(),
         DefaultModel: document.getElementById('OpenAIApi_DefaultModel').value.trim(),
         EmbeddingModel: document.getElementById('OpenAIApi_EmbeddingModel').value.trim(),
-        enablePromptProtection: document.getElementById('OpenAIApi_enablePromptProtection').checked
+        enablePromptProtection: document.getElementById('OpenAIApi_enablePromptProtection').checked,
+        RequestTimeoutSeconds: numberField('OpenAIApi_RequestTimeoutSeconds'),
+        SkipCheck: document.getElementById('OpenAIApi_SkipCheck').checked
       },
       LogToFile: document.getElementById('LogToFile').checked,
       CheckForNewVersion: document.getElementById('CheckForNewVersion').checked,
@@ -973,7 +994,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const result = await window.api.saveConfig(newConfig);
     if (result.success) {
-      cachedConfig = JSON.parse(JSON.stringify(newConfig));
+      // Re-read: the saved file is the merge of this form over the previous config.
+      try { cachedConfig = JSON.parse(JSON.stringify(await window.api.getConfig())); } catch (_) { cachedConfig = JSON.parse(JSON.stringify(newConfig)); }
       unsavedChanges = false;
       document.getElementById('saveBtn').hidden = true;
       document.getElementById('cancelBtn').hidden = true;

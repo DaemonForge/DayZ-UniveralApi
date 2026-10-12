@@ -392,9 +392,8 @@ function showError(message) {
   }
 }
 
+// Covers attribute positions too (data-collection="..."): textContent->innerHTML left quotes unescaped.
 function escapeHtml(text) {
   if (text === null || text === undefined) return '';
-  const div = document.createElement('div');
-  div.textContent = String(text);
-  return div.innerHTML;
+  return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }

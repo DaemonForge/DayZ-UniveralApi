@@ -64,7 +64,7 @@ function renderModList(filter = '') {
   modListEl.innerHTML = '';
 
   const filtered = query
-    ? mods.filter(m => (m.modName || m.modId).toLowerCase().includes(query) || (m.description || '').toLowerCase().includes(query))
+    ? mods.filter(m => String(m.modName || m.modId).toLowerCase().includes(query) || String(m.description || '').toLowerCase().includes(query))
     : mods.slice();
 
   if (filtered.length === 0) {
@@ -188,8 +188,8 @@ function renderTemplate(mod) {
   const bridgeScript = buildBridgeScript(mod.modId, mod.globals || []);
   const html = injectBridgeIntoTemplate(mod.template, bridgeScript);
 
-  // Create a blob URL for the iframe
-  const blob = new Blob([html], { type: 'text/html' });
+  // Create a blob URL for the iframe (explicit charset: the bridge may precede the template's <meta charset>)
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
   const blobUrl = URL.createObjectURL(blob);
 
   const iframe = document.createElement('iframe');
@@ -230,17 +230,16 @@ function buildBridgeScript(modId, globals) {
   function _sendRequest(type, payload) {
     return new Promise(function(resolve, reject) {
       var requestId = _generateRequestId();
-      _pendingRequests[requestId] = { resolve: resolve, reject: reject };
-      var msg = Object.assign({ type: type, requestId: requestId }, payload || {});
-      window.parent.postMessage(msg, '*');
-
-      // Timeout after 30s
-      setTimeout(function() {
+      // Timeout after 30s (cleared by a ':pending' message while the operator reads the confirm modal)
+      var timer = setTimeout(function() {
         if (_pendingRequests[requestId]) {
           delete _pendingRequests[requestId];
           reject(new Error('Request timed out: ' + type));
         }
       }, 30000);
+      _pendingRequests[requestId] = { resolve: resolve, reject: reject, timer: timer };
+      var msg = Object.assign({ type: type, requestId: requestId }, payload || {});
+      window.parent.postMessage(msg, '*');
     });
   }
 
@@ -252,9 +251,16 @@ function buildBridgeScript(modId, globals) {
     // Handle responses
     if (data.requestId && _pendingRequests[data.requestId]) {
       var pending = _pendingRequests[data.requestId];
+      if (data.type.slice(-8) === ':pending') {
+        // The host is waiting on the operator (save confirmation): no deadline applies.
+        clearTimeout(pending.timer);
+        return;
+      }
+      clearTimeout(pending.timer);
       delete _pendingRequests[data.requestId];
       if (data.success) {
-        pending.resolve(data.data !== undefined ? data.data : true);
+        // 'data' present (even null) is the payload; absent means a bare success (saveGlobal).
+        pending.resolve(Object.prototype.hasOwnProperty.call(data, 'data') ? data.data : true);
       } else {
         pending.reject(new Error(data.error || 'Unknown error'));
       }
@@ -342,17 +348,21 @@ function buildBridgeScript(modId, globals) {
 }
 
 /**
- * Inject the bridge script into the template HTML.
- * Inserts before </head> if present, otherwise before </body> or at the end.
+ * Inject the bridge script into the template HTML so it runs BEFORE any template script:
+ * before </head> when there is a head, otherwise right after the opening <body> tag (a
+ * head-less template used to get the bridge appended after its own scripts had already thrown
+ * "UF is not defined"), otherwise prepended. Function replacers only: with a string
+ * replacement, `$'`/`$&`/`$$` inside the embedded global names corrupted the script.
  */
 function injectBridgeIntoTemplate(template, bridgeScript) {
-  if (template.includes('</head>')) {
-    return template.replace('</head>', bridgeScript + '\n</head>');
+  const insert = () => bridgeScript;
+  if (/<\/head>/i.test(template)) {
+    return template.replace(/<\/head>/i, (m) => insert() + '\n' + m);
   }
-  if (template.includes('</body>')) {
-    return template.replace('</body>', bridgeScript + '\n</body>');
+  if (/<body[^>]*>/i.test(template)) {
+    return template.replace(/<body[^>]*>/i, (m) => m + '\n' + insert());
   }
-  return template + '\n' + bridgeScript;
+  return bridgeScript + '\n' + template;
 }
 
 // ─── Save Confirmation Modal ───
@@ -433,9 +443,8 @@ function _showBatchSaveModal() {
 }
 
 function _escHtml(s) {
-  const d = document.createElement('div');
-  d.textContent = s || '';
-  return d.innerHTML;
+  if (s === undefined || s === null) return '';
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function closeBatchSave(approved) {
@@ -541,6 +550,9 @@ window.addEventListener('message', async (event) => {
       case 'modSettings:saveGlobal': {
         log('iframe requested saveGlobal', { globalName: data.globalName });
 
+        // Tell the bridge to drop its 30 s deadline: the operator may read the confirm modal for
+        // longer, and the template used to get "timed out" while the write then happened anyway.
+        sendToIframe(event.source, data.type + ':pending', data.requestId, true);
         // Show confirmation modal before writing
         const confirmed = await confirmSave(data.globalName, data.data);
         if (!confirmed) {
@@ -611,10 +623,11 @@ function sendToIframe(source, type, requestId, success, data, error) {
     return;
   }
   const msg = { type, requestId, success };
-  if (data !== undefined && data !== null) msg.data = data;
+  // null travels: loadGlobal of a missing global must resolve null (documented), not `true`.
+  if (data !== undefined) msg.data = data;
   if (error) msg.error = error;
   try {
-    log('sendToIframe:', { type, requestId, success, hasData: data !== undefined && data !== null, error: error || null });
+    log('sendToIframe:', { type, requestId, success, hasData: data !== undefined, error: error || null });
     source.postMessage(msg, '*');
   } catch (err) {
     logError('Failed to send message to iframe', err);

@@ -265,6 +265,19 @@ async function saveCurrentModule() {
 ${messages.join('\n')}`);
   }
 
+  // The mod reads this document into a typed DTO: a removed key or a changed JSON type fails
+  // its EVERY Globals Load (UF_JSONERROR) until an operator fixes it by hand. The service cannot
+  // know the DTO, so diff against what the mod last stored and make the operator confirm.
+  const shapeWarning = describeShapeChanges(originalJson, parsed);
+  if (shapeWarning === false) {
+    setStatus('error', 'Refusing to change the top-level document between an object and an array.');
+    return;
+  }
+  if (shapeWarning && !window.confirm(`${shapeWarning}\n\nThe mod may no longer be able to read this global. Save anyway?`)) {
+    setStatus('warning', 'Save cancelled');
+    return;
+  }
+
   const bridge = getBridge();
   if (!bridge || typeof bridge.save !== 'function') {
     setStatus('error', 'Globals bridge unavailable. Please restart the app.');
@@ -290,6 +303,32 @@ ${messages.join('\n')}`);
   setDirtyState(false);
   await loadModuleList(currentMod);
   setStatus('success', 'Saved');
+}
+
+// JSON type as the Enforce reader sees it.
+function jsonType(v) {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  return typeof v;
+}
+
+/**
+ * Compare the edited document with the last stored one.
+ * Returns false for an object<->array change at the top level (refused), a human-readable
+ * summary when keys were removed or changed JSON type (confirm), or '' when nothing risky changed.
+ */
+function describeShapeChanges(previousJson, next) {
+  let prev;
+  try { prev = previousJson ? JSON.parse(previousJson) : {}; } catch (_) { return ''; }
+  if (jsonType(prev) !== jsonType(next) && (jsonType(prev) === 'array' || jsonType(next) === 'array')) return false;
+  if (jsonType(prev) !== 'object' || jsonType(next) !== 'object') return '';
+  const removed = Object.keys(prev).filter((k) => !(k in next));
+  const retyped = Object.keys(prev).filter((k) => k in next && jsonType(prev[k]) !== jsonType(next[k]))
+    .map((k) => `${k}: ${jsonType(prev[k])} -> ${jsonType(next[k])}`);
+  const lines = [];
+  if (removed.length) lines.push(`Removed keys: ${removed.join(', ')}`);
+  if (retyped.length) lines.push(`Changed types: ${retyped.join(', ')}`);
+  return lines.join('\n');
 }
 
 function describeJsonError(error, source) {

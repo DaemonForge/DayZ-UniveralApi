@@ -16,7 +16,8 @@
 
 const { spawn, execFile } = require('child_process');
 const path = require('path');
-const { existsSync, mkdirSync, createWriteStream, unlinkSync, readFileSync, writeFileSync, renameSync } = require('fs');
+const { existsSync, mkdirSync, createWriteStream, unlinkSync, readFileSync, writeFileSync, renameSync, chmodSync } = require('fs');
+const { pipeline } = require('stream');
 const https = require('https');
 const http = require('http');
 const { createLogger } = require('./utils');
@@ -52,6 +53,8 @@ class TunnelManager {
     this._listeners = [];
     this._updateCheckTimer = null;
     this._metaLoaded = false;
+    this._downloadPromise = null; // in-flight downloadBinary(), shared by concurrent callers
+    this._startPromise = null;    // in-flight start(), shared by concurrent callers
   }
 
   /**
@@ -122,48 +125,84 @@ class TunnelManager {
   }
 
   /**
-   * Download the cloudflared binary for the current platform.
-   * After download, detects the installed version from the binary itself.
+   * Download and install the cloudflared binary for the current platform.
+   * Concurrent callers (autoStart + tray Start + Settings "Download") share ONE download; two
+   * used to write the same .tmp file and the first rename could install the other's half file.
    */
-  async downloadBinary(onProgress) {
+  // One in-flight fetch, shared by downloadBinary() and update(): two concurrent fetches wrote
+  // the same .tmp and the first rename could install the other's half file.
+  _fetchShared(onProgress) {
+    if (!this._fetchPromise) {
+      this._fetchPromise = this._fetchToTmp(onProgress).finally(() => { this._fetchPromise = null; });
+    }
+    return this._fetchPromise;
+  }
+
+  downloadBinary(onProgress) {
+    if (!this._downloadPromise) {
+      this._downloadPromise = this._fetchShared(onProgress)
+        .then((tmp) => this._installTmp(tmp))
+        .finally(() => { this._downloadPromise = null; });
+    }
+    return this._downloadPromise;
+  }
+
+  /**
+   * Download the binary to <binary>.tmp and resolve with that path. The installed binary (and a
+   * running tunnel) are untouched until _installTmp(), so a failed download loses nothing.
+   */
+  async _fetchToTmp(onProgress) {
     const info = PLATFORM_MAP[process.platform];
     if (!info) {
       throw new Error(`Unsupported platform: ${process.platform}`);
     }
-
     if (!existsSync(this._binDir)) {
       mkdirSync(this._binDir, { recursive: true });
     }
-
-    const dest = this.getBinaryPath();
-
-    // Clean up any leftover partial download from a previous interrupted attempt
-    const tmpDest = dest + '.tmp';
-    if (existsSync(tmpDest)) {
-      try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
-    }
+    const tmpDest = this.getBinaryPath() + '.tmp';
+    try { unlinkSync(tmpDest); } catch (_) { /* no leftover from an interrupted attempt */ }
 
     this._status.downloading = true;
     this._emit();
-
     logger.info(`Downloading cloudflared from ${info.url}`);
-
     try {
-      await this._downloadFile(info.url, dest, onProgress);
-      // Make executable on Unix
-      if (process.platform !== 'win32') {
-        const { chmodSync } = require('fs');
-        chmodSync(dest, 0o755);
-      }
-      // Detect installed version from the binary
-      const version = await this._detectVersion();
-      this._status.installedVersion = version;
-      this._saveMeta();
-      logger.info(`cloudflared downloaded successfully (version: ${version || 'unknown'})`);
+      await this._downloadFile(info.url, tmpDest, onProgress);
+      return tmpDest;
     } finally {
       this._status.downloading = false;
       this._emit();
     }
+  }
+
+  /**
+   * Move a downloaded .tmp over the binary (retrying while Windows still holds the old exe open),
+   * then record the installed version.
+   */
+  async _installTmp(tmpDest) {
+    const dest = this.getBinaryPath();
+    const maxRetries = 5;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        renameSync(tmpDest, dest);
+        break;
+      } catch (err) {
+        if (attempt >= maxRetries) {
+          try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
+          logger.error('Failed to replace cloudflared binary after retries: ' + err.message);
+          throw new Error('Cannot replace the cloudflared binary. Is it still running?');
+        }
+        logger.warn(`Binary still locked (attempt ${attempt}/${maxRetries}), retrying in 1s...`);
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    if (process.platform !== 'win32') {
+      chmodSync(dest, 0o755);
+    }
+    const version = await this._detectVersion();
+    this._status.installedVersion = version;
+    this._saveMeta();
+    this._emit();
+    logger.info(`cloudflared installed successfully (version: ${version || 'unknown'})`);
   }
 
   /**
@@ -232,35 +271,19 @@ class TunnelManager {
    * @param {string} [token] - If provided and tunnel was running, restarts after update
    */
   async update(token) {
+    // Download FIRST, while the current binary keeps serving: the old order (stop, delete,
+    // download) left the tunnel down with no binary at all whenever GitHub was unreachable.
+    // ponytail: no lock against a concurrent start() mid-update; the install rename then
+    // fails on the locked exe and the old binary stays - add a shared busy promise if it bites.
+    const tmp = await this._fetchShared();
+
     const wasRunning = this._status.running;
-    
     if (wasRunning) {
       logger.info('Stopping tunnel for update...');
-      this.stop();
-      // Wait for process to exit
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      await this.stop();
     }
 
-    // Delete old binary — with retry logic for Windows file locking
-    const binPath = this.getBinaryPath();
-    if (existsSync(binPath)) {
-      const maxRetries = 5;
-      for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        try {
-          unlinkSync(binPath);
-          break; // success
-        } catch (err) {
-          if (attempt === maxRetries) {
-            logger.error('Failed to remove old binary after retries: ' + err.message);
-            throw new Error('Cannot remove old cloudflared binary. Is it still running?');
-          }
-          logger.warn(`File still locked (attempt ${attempt}/${maxRetries}), retrying in 1s...`);
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-      }
-    }
-
-    await this.downloadBinary();
+    await this._installTmp(tmp);
 
     // Restart if it was running and we have a token
     if (wasRunning && token) {
@@ -321,66 +344,52 @@ class TunnelManager {
   }
 
   /**
-   * Download a file, following redirects.
-   * Downloads to a .tmp file first and renames on success to prevent corrupt partial downloads.
+   * Download a URL into tmpDest, following redirects. Settles on EVERY outcome: the old
+   * pipe()+'finish' never settled when the connection dropped mid-body (no response error
+   * listener, so 'finish' never fired and status.downloading stayed true until restart).
    */
-  _downloadFile(url, dest, onProgress, redirectCount = 0) {
+  _downloadFile(url, tmpDest, onProgress, redirectCount = 0) {
     if (redirectCount > 5) {
       return Promise.reject(new Error('Too many redirects'));
     }
-    const tmpDest = dest + '.tmp';
     return new Promise((resolve, reject) => {
       const mod = url.startsWith('https') ? https : http;
+      const fail = (err) => {
+        try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
+        reject(err);
+      };
       const request = mod.get(url, { headers: { 'User-Agent': 'UFServerService' } }, (response) => {
         // Handle redirects
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
           response.destroy();
-          return this._downloadFile(response.headers.location, dest, onProgress, redirectCount + 1)
+          return this._downloadFile(response.headers.location, tmpDest, onProgress, redirectCount + 1)
             .then(resolve, reject);
         }
         if (response.statusCode !== 200) {
           response.destroy();
-          return reject(new Error(`Download failed with status ${response.statusCode}`));
+          return fail(new Error(`Download failed with status ${response.statusCode}`));
         }
 
         const totalBytes = parseInt(response.headers['content-length'] || '0', 10);
         let downloadedBytes = 0;
-
-        const file = createWriteStream(tmpDest);
         response.on('data', (chunk) => {
           downloadedBytes += chunk.length;
           if (onProgress && totalBytes > 0) {
             onProgress(Math.round((downloadedBytes / totalBytes) * 100));
           }
         });
-        response.pipe(file);
-        file.on('finish', () => {
-          file.close(() => {
-            try {
-              // Atomic rename: tmp -> final destination (prevents corrupt partial files)
-              renameSync(tmpDest, dest);
-              resolve();
-            } catch (err) {
-              try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
-              reject(err);
-            }
-          });
-        });
-        file.on('error', (err) => {
-          file.close();
-          try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
-          reject(err);
+        // pipeline() reports a cut connection as ERR_STREAM_PREMATURE_CLOSE and closes the file.
+        pipeline(response, createWriteStream(tmpDest), (err) => {
+          if (err) return fail(err);
+          if (totalBytes > 0 && downloadedBytes !== totalBytes) {
+            return fail(new Error(`Download incomplete (${downloadedBytes} of ${totalBytes} bytes)`));
+          }
+          resolve();
         });
       });
-      request.on('error', (err) => {
-        try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
-        reject(err);
-      });
-      request.setTimeout(60000, () => {
-        request.destroy();
-        try { unlinkSync(tmpDest); } catch (_) { /* ignore */ }
-        reject(new Error('Download timed out'));
-      });
+      request.on('error', fail);
+      // Idle-socket timeout; destroy(err) routes through request 'error' or the pipeline callback.
+      request.setTimeout(60000, () => request.destroy(new Error('Download timed out')));
     });
   }
 
@@ -388,11 +397,20 @@ class TunnelManager {
    * Start the cloudflared tunnel with the given token.
    * @param {string} token - Cloudflare tunnel token from Zero Trust dashboard
    */
-  async start(token) {
+  start(token) {
     if (this._process) {
       logger.warn('Tunnel already running (PID: ' + this._process.pid + ')');
-      return;
+      return Promise.resolve();
     }
+    // One start at a time: _process is only set after the (possibly long) download, so a
+    // second start() during it used to download again and spawn a second, untracked cloudflared.
+    if (!this._startPromise) {
+      this._startPromise = this._start(token).finally(() => { this._startPromise = null; });
+    }
+    return this._startPromise;
+  }
+
+  async _start(token) {
     if (!token) {
       throw new Error('Tunnel token is required. Get it from Cloudflare Zero Trust dashboard.');
     }
@@ -402,17 +420,20 @@ class TunnelManager {
       logger.info('cloudflared binary not found, downloading...');
       await this.downloadBinary();
     }
+    if (this._process) return; // started by someone else while we downloaded
 
     const binPath = this.getBinaryPath();
     logger.info('Starting cloudflared tunnel...');
 
     this._status.errors = [];
 
-    const args = ['tunnel', '--no-autoupdate', 'run', '--token', token];
-    
+    // The token goes through the environment (cloudflared reads TUNNEL_TOKEN), not argv: a
+    // command-line argument is readable by every local user via the process list.
+    const args = ['tunnel', '--no-autoupdate', 'run'];
     const proc = spawn(binPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      env: { ...process.env, TUNNEL_TOKEN: token }
     });
 
     this._process = proc;
@@ -659,22 +680,30 @@ class TunnelManager {
   stop() {
     if (!this._process) {
       logger.info('No tunnel process running');
-      return;
+      return Promise.resolve();
     }
     this._stopping = true;
     logger.info('Stopping cloudflared tunnel...');
+    const proc = this._process;
+    // Resolves once the process has exited (or after the SIGKILL deadline), so update() can
+    // replace the binary without a blind fixed wait.
+    const exited = new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode) return resolve();
+      proc.once('exit', () => resolve());
+      const t = setTimeout(resolve, 6000);
+      if (typeof t.unref === 'function') t.unref();
+    });
     try {
       if (process.platform === 'win32') {
         // On Windows, kill the process tree
-        spawn('taskkill', ['/pid', String(this._process.pid), '/T', '/F'], { windowsHide: true });
+        spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true });
       } else {
-        this._process.kill('SIGTERM');
+        proc.kill('SIGTERM');
       }
     } catch (err) {
       logger.error('Error stopping tunnel: ' + err.message);
     }
     // Force kill after 5 seconds if still running
-    const proc = this._process;
     setTimeout(() => {
       try {
         if (proc && !proc.killed) {
@@ -682,18 +711,22 @@ class TunnelManager {
         }
       } catch (_) { /* already dead */ }
     }, 5000);
+    return exited;
   }
 
   /**
-   * Clean up state after process exits.
+   * Clean up state after process exits. Errors from an UNEXPECTED exit are kept: a bad token or
+   * a spawn failure exits within a second, and clearing them here hid the message from Settings
+   * and the tray. An operator-requested stop clears them (cloudflared logs "context canceled"
+   * noise on shutdown); start() resets them on the next attempt anyway.
    */
   _cleanup() {
     this._process = null;
+    if (this._stopping) this._status.errors = [];
     this._stopping = false;
     this._status.running = false;
     this._status.pid = null;
     this._status.hostname = null;
-    this._status.errors = [];
     this._emit();
   }
 

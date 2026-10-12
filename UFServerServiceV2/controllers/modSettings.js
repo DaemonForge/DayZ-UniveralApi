@@ -104,6 +104,12 @@ router.post("/Register/:modId", requireServerAuth, async (req, res) => {
     if (payload.template.length > 2 * 1024 * 1024) {
       return res.status(400).json({ Status: "Error", Error: "Template exceeds maximum size of 2MB" });
     }
+    // Coerce the metadata at the trust boundary: a non-string modName made the Mod Settings
+    // window's search filter throw (toLowerCase) and stop listing EVERY mod; non-string globals
+    // were serialised verbatim into the rendered template.
+    if (payload.modName !== undefined && payload.modName !== null) payload.modName = String(payload.modName).slice(0, 128);
+    if (payload.author !== undefined && payload.author !== null) payload.author = String(payload.author).slice(0, 128);
+    payload.globals = (Array.isArray(payload.globals) ? payload.globals : []).filter(g => typeof g === 'string').slice(0, 256);
 
     const doc = await upsertModSettings(modId, payload);
     logger.info(`Mod settings ${doc.action}: '${doc.modName}' (modId: ${modId}) by server '${req.serverId}'`, { modId, modName: doc.modName, action: doc.action, server: req.serverId });

@@ -2,7 +2,8 @@
 // Manages MongoDB indexes - retrieving current indexes, creating new ones, and analyzing coverage
 
 const { createLogger } = require('../utils');
-const { getDb } = require('./db');
+// Desktop index optimizer: index builds and collection stats run on the maintenance pool.
+const { getMaintenanceDb: getDb } = require('./db');
 const { getAnalyzer } = require('./queryAnalyzer');
 const logger = createLogger(global.logger, 'IndexManager');
 

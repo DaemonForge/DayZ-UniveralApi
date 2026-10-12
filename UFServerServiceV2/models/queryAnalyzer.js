@@ -4,9 +4,16 @@
 const { createLogger } = require('../utils');
 const logger = createLogger(global.logger, 'QueryAnalyzer');
 
+// Objects fields that are always arrays (SecureSave/SetAccess $set both on every write). A compound
+// index over two of them is a "parallel arrays" index: MongoDB may let it build on a collection
+// without secured documents, after which every secure write fails - so never recommend one.
+const PARALLEL_ARRAY_FIELDS = ['AllowedPlayers', 'AccessRules'];
+// indexManager.createIndex refuses more than 10 fields; wider patterns are not worth tracking.
+const MAX_INDEX_FIELDS = 10;
+
 class QueryAnalyzer {
   constructor() {
-    // Track query patterns: { collection: { querySignature: { count, lastUsed, examples } } }
+    // Track query patterns: { collection: { querySignature: { count, lastUsed, fields } } }
     this.queryPatterns = new Map();
     this.startTime = Date.now();
     this.maxPatternsPerCollection = 100; // Prevent memory leak
@@ -21,8 +28,11 @@ class QueryAnalyzer {
    */
   recordQuery(collection, query, sort = {}, executionTime = 0) {
     try {
-      const signature = this._generateQuerySignature(query, sort);
-      
+      const fields = this._extractFields(query, sort);
+      // Nothing indexable (pure $or query) or too wide to ever become an index: do not retain.
+      if (fields.length === 0 || fields.length > MAX_INDEX_FIELDS) return;
+      const signature = fields.slice().sort().join('|');
+
       if (!this.queryPatterns.has(collection)) {
         this.queryPatterns.set(collection, new Map());
       }
@@ -48,42 +58,30 @@ class QueryAnalyzer {
           }
         }
         
+        // No sample bodies: the old `examples` kept up to 3 full parsed request bodies per
+        // pattern (up to 16 MB each, 100 patterns per collection) for the process lifetime and
+        // nothing rendered them. Want a sample again? Store JSON.stringify(query).slice(0, 500).
         collectionPatterns.set(signature, {
           count: 0,
-          fields: this._extractFields(query, sort),
+          fields,
           totalExecutionTime: 0,
-          examples: [],
           firstSeen: Date.now(),
           lastUsed: Date.now()
         });
       }
-      
+
       const pattern = collectionPatterns.get(signature);
       pattern.count++;
       pattern.lastUsed = Date.now();
       pattern.totalExecutionTime += executionTime;
-      
-      // Keep up to 3 example queries
-      if (pattern.examples.length < 3) {
-        pattern.examples.push({ query, sort, executionTime });
-      }
-      
-      logger.debug(`Recorded query pattern for ${collection}`, { 
+
+      logger.debug(`Recorded query pattern for ${collection}`, {
         signature, 
         count: pattern.count 
       });
     } catch (err) {
       logger.error('Failed to record query pattern', { error: err.message });
     }
-  }
-
-  /**
-   * Generates a signature for a query to identify similar patterns
-   * @private
-   */
-  _generateQuerySignature(query, sort) {
-    const fields = this._extractFields(query, sort);
-    return fields.sort().join('|');
   }
 
   /**
@@ -112,12 +110,12 @@ class QueryAnalyzer {
     if (!obj || typeof obj !== 'object') return;
     
     for (const [key, value] of Object.entries(obj)) {
-      // Skip MongoDB operators
+      // Skip MongoDB operators. Only $and branches contribute fields: $or/$nor/$not alternatives
+      // cannot form a usable compound-index prefix, and $or is where the service injects the
+      // AllowedPlayers/AccessRules visibility clause for player queries (parallel arrays).
       if (key.startsWith('$')) {
-        if (Array.isArray(value)) {
+        if (key === '$and' && Array.isArray(value)) {
           value.forEach(item => this._extractFieldsRecursive(item, fields, path));
-        } else if (typeof value === 'object') {
-          this._extractFieldsRecursive(value, fields, path);
         }
         continue;
       }
@@ -146,7 +144,9 @@ class QueryAnalyzer {
       for (const [signature, pattern] of patterns.entries()) {
         // Only recommend if query is used frequently enough
         if (pattern.count < minQueryCount) continue;
-        
+        // Never a compound index over two always-array fields (see PARALLEL_ARRAY_FIELDS).
+        if (pattern.fields.filter(f => PARALLEL_ARRAY_FIELDS.includes(f.split('.')[0])).length > 1) continue;
+
         const avgExecutionTime = pattern.totalExecutionTime / pattern.count;
         const queriesPerHour = pattern.count / Math.max(uptimeHours, 0.1);
         
@@ -173,7 +173,6 @@ class QueryAnalyzer {
           priorityScore,
           firstSeen: new Date(pattern.firstSeen).toISOString(),
           lastUsed: new Date(pattern.lastUsed).toISOString(),
-          example: pattern.examples[0],
           reason: this._generateReason(pattern, avgExecutionTime, queriesPerHour)
         });
       }
