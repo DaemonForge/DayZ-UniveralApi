@@ -11,7 +11,8 @@ global.config = { DBServer: 'mongodb://127.0.0.1:27017', DB: 'test', Discord: {}
 // No mongo here: make the GUID lookup fail immediately instead of waiting out
 // serverSelectionTimeoutMS. GetGUIDFromDiscordId catches it and yields "".
 const dbPath = require.resolve('./models/db');
-require.cache[dbPath] = { id: dbPath, loaded: true, exports: { getDb: async () => { throw new Error('no db in test'); } } };
+let dbCalls = 0;
+require.cache[dbPath] = { id: dbPath, loaded: true, exports: { getDb: async () => { dbCalls++; throw new Error('no db in test'); } } };
 
 const { Collection, PermissionsBitField } = require('discord.js');
 const { ReMapMessage } = require('./discord/dsUtils');
@@ -51,9 +52,32 @@ const msg = (over = {}) => ({
     const named = { id: '10', username: 'user', globalName: 'Global' };
     assert.strictEqual((await ReMapMessage(msg({ member: { displayName: 'Nick' }, author: named }))).AuthorName, 'Nick');
     assert.strictEqual((await ReMapMessage(msg({ author: named }))).AuthorName, 'Global');
-    // The webhook case: member is null and username carries the relayed player's name.
-    assert.strictEqual((await ReMapMessage(msg())).AuthorName, 'RelayedPlayerName');
     assert.strictEqual((await ReMapMessage(msg({ author: { id: '10' } }))).AuthorName, '');
+
+    // ---- webhook and bot messages: included, unflagged, named by their own data ----
+    // discord.js leaves member null for a webhook (it resolves via guild members, and a webhook
+    // id is not a member), so author.username is the webhook's PER-MESSAGE name - which is how a
+    // relayed in-game message keeps the player's name on the round trip.
+    const hook = msg({ webhookId: 'wh1', author: { id: 'wh1', username: 'SurvivorSteve', globalName: null } });
+    assert.strictEqual((await ReMapMessage(hook)).AuthorName, 'SurvivorSteve');
+    // A bot that IS a guild member keeps its server nickname, same rule as a human.
+    const bot = msg({ author: { id: '99', username: 'MyBot', globalName: null, bot: true }, member: { displayName: 'BotNick' } });
+    assert.strictEqual((await ReMapMessage(bot)).AuthorName, 'BotNick');
+
+    // Not flagged: a webhook message serializes to exactly the same key set as a human one, so
+    // nothing downstream can tell them apart (and nothing filters them out).
+    assert.deepStrictEqual(
+        Object.keys(JSON.parse(JSON.stringify(await ReMapMessage(hook)))).sort(),
+        Object.keys(JSON.parse(JSON.stringify(await ReMapMessage(msg({ author: named }))))).sort()
+    );
+    assert.strictEqual((await ReMapMessage(hook)).AuthorId, 'wh1');
+
+    // A webhook id is not a user id, so it must not cost a player lookup.
+    const before = dbCalls;
+    await ReMapMessage(hook);
+    assert.strictEqual(dbCalls, before, 'webhook message must skip the GUID lookup');
+    await ReMapMessage(msg({ author: named }));
+    assert.ok(dbCalls > before, 'a human-authored message still resolves its GUID');
 
     // ---- TimeStamp must be SECONDS: Enforce parses it into a 32-bit int ----
     const ts = (await ReMapMessage(msg())).TimeStamp;

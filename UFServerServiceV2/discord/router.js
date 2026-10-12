@@ -3,7 +3,7 @@ const {requireServerAuth, requirePlayerOrServerAuth} = require('../auth/utils')
 const {CheckIdHasRole, CheckId, AddRole, RemoveRole, GetUserAndRoles, PlayerVoiceMute, PlayerVoiceKick, ChannelVoiceMove, SendMessageUser, PlayerVoiceGetChannel, SetNicknameUser} = require('./user');
 const {CreateChannel, DeleteChannel, EditChannel, InviteChannel, SendMessageChannel, GetMessagesChannel} = require('./channels');
 const {GenerateLimiter, NormalizeToGUID} = require('../utils');
-const {renderRootErrorTemplate, HandleCallBack,RenderLogin, GetLoginTemplate, GetErrorTemplate, SendLoginPage} = require('./login');
+const {renderRootErrorTemplate, HandleCallBack, HandleSteamReturn, RenderLogin, GetErrorTemplate, SendLoginPage, STEAMID64_REGEX, discordNotConfigured} = require('./login');
 const {render} = require('ejs');
 
 const {createLogger} = require('../utils');
@@ -29,6 +29,9 @@ router.use((req, res, next) => {
 
 // apply rate limiter to all requests
 router.use(GenerateLimiter(global.config.RequestLimitQuery || 400, 10));
+// The browser pages drive outbound ip-api / Steam / Discord token calls, so they get a far tighter
+// per-IP budget than the API (a full link flow is 4 requests).
+const webLimiter = GenerateLimiter(20, 60);
 
 /**
  *  Add Role to User
@@ -236,22 +239,21 @@ router.post('/Channel/Messages/:id', requirePlayerOrServerAuth, GetMessagesChann
  */
 router.get('/', renderRootErrorTemplate);
 
-router.get('/login/:id', RenderLogin);
+router.get('/login/:id', webLimiter, RenderLogin);
 
-router.get('/callback', HandleCallBack);
+router.get('/steam', webLimiter, HandleSteamReturn);
+
+router.get('/callback', webLimiter, HandleCallBack);
 
 
-router.get('/:id', async (req, res) => {
-    let LoginTemplate = await GetLoginTemplate();
-    let ErrorTemplate = await GetErrorTemplate();
+router.get('/:id', webLimiter, async (req, res) => {
     let id = req.params.id;
-    let GUID = NormalizeToGUID(id);
-    if ( global.config.Discord.Client_Id === "" || global.config.Discord.Client_Secret === ""  || global.config.Discord.Bot_Token === ""  || global.config.Discord.Guild_Id === "" || global.config.Discord.Client_Id === undefined || global.config.Discord.Client_Secret === undefined  || global.config.Discord.Bot_Token === undefined  || global.config.Discord.Guild_Id === undefined )
-        res.send(render(ErrorTemplate, {TheError: "Discord Intergration is not setup for this server", Type: "NotSetup"}));
-    else if (id.match(/[1-9][0-9]{16,16}/)) {
-        SendLoginPage(res,id,GUID)
-    } else
-        res.send(render(ErrorTemplate, {TheError: "Invalid URL", Type: "BadURL"}));
+    if (discordNotConfigured())
+        res.send(render(GetErrorTemplate(), {TheError: "Discord Integration is not setup for this server", Type: "NotSetup"}));
+    else if (STEAMID64_REGEX.test(id)) // anchored: the id is reflected into the page's script
+        await SendLoginPage(res, id, NormalizeToGUID(id));
+    else
+        res.send(render(GetErrorTemplate(), {TheError: "Invalid URL", Type: "BadURL"}));
 });
 
 module.exports = router;

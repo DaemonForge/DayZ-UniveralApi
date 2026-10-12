@@ -13,7 +13,9 @@ async function GetGUIDFromDiscordId(dsid){
         let collection = db.collection("Players");
         let data = await collection.findOne({ "Discord.id": dsid }, { projection: { GUID: 1 } });
         if (!data){
-            logger.warn("Can't find Player with Discord ID " + dsid);
+            // Debug, not warn: an unlinked Discord user is a normal outcome, and on a synced
+            // chat channel every bot/relay author hits this on every poll.
+            logger.debug("Can't find Player with Discord ID " + dsid);
             return "";
         }
         return data.GUID || "";
@@ -30,7 +32,10 @@ async function GetDiscordObj(guid, rethrow = false){
             // (getPlayer's findOne, a second round-trip after playerExists's
             // countDocuments) surfaces as an error too, not a false "not linked".
             let data = await getPlayerModData(guid, "Discord", undefined, rethrow);
-            return data;
+            // Only a real Discord user id counts as linked (callers test === undefined): a legacy
+            // ""/undefined/"0" id would otherwise reach guild.members.fetch("") - a FULL guild
+            // member chunk fetch - from the public CheckRole route.
+            return isSnowflake(data?.id) ? data : undefined;
         } else {
             return undefined;
         }
@@ -83,8 +88,19 @@ function GetClientID(req){
 }
 
 
+// Maps a discord.js Message onto the wire shape the Enforce SDK parses.
+//
+// Webhook- and bot-authored messages are mapped exactly like human ones: they are never filtered
+// out, and the result carries no flag saying where a message came from. That is deliberate - the
+// echo path depends on a relayed in-game message being readable back out of the channel, and a
+// consumer that wanted to hide bots could not do it from this payload anyway.
 async function ReMapMessage(obj) {
-    let guid = await GetGUIDFromDiscordId(obj.author.id);
+    // A webhook id is not a Discord USER id, so the player lookup can never match it. Skip the
+    // per-message DB round trip instead of spending one on every relayed message.
+    let guid = "";
+    if (!obj.webhookId) {
+        guid = await GetGUIDFromDiscordId(obj.author.id);
+    }
     // messageId, not messageID - v14 renamed it, so the old key silently made every reply look
     // like a top-level message.
     let RepliedTo = obj?.reference?.messageId || "";
@@ -99,4 +115,19 @@ async function ReMapMessage(obj) {
 
 }
 
-module.exports = {GetGUIDFromDiscordId,GetDiscordObj,RefreshDiscordAvatar,GetClientID,ReMapMessage}  //Exporting the functions to be used in other files
+// Discord snowflake id (role/user/channel). roles.fetch(undefined) returns EVERY guild role and
+// members.fetch(undefined) chunks the whole guild, so ids are checked before they reach discord.js.
+const SNOWFLAKE = /^\d{17,20}$/;
+function isSnowflake(v){ return typeof v === "string" && SNOWFLAKE.test(v); }
+
+// Maps a Discord failure onto the mod's Status envelope. Always answered with HTTP 200: a 4xx makes
+// the client treat the call as an auth failure (token renewal), and the mod maps NoPerms ->
+// UF_UNAUTHORIZED, NotFound -> UF_NOTFOUND, anything else -> UF_ERROR.
+const DS_NOT_FOUND = new Set([10003, 10004, 10007, 10008, 10011, 10013, 40032]); // Unknown channel/guild/member/message/role/user, not in voice
+function discordFailure(e, notFoundText){
+    const code = e?.code;
+    const Status = DS_NOT_FOUND.has(code) ? "NotFound" : (code === 50001 || code === 50013) ? "NoPerms" : "Error";
+    return { Status, Error: (Status === "NotFound" && notFoundText) ? notFoundText : `${e?.message || e}` };
+}
+
+module.exports = {GetGUIDFromDiscordId,GetDiscordObj,RefreshDiscordAvatar,GetClientID,ReMapMessage,discordFailure,isSnowflake}  //Exporting the functions to be used in other files

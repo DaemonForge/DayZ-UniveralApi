@@ -1,8 +1,8 @@
 const client = require("./bot.js");
-const { User, GuildMember, Guild, PermissionFlagsBits, ChannelType } = require("discord.js");
-const { ReMapMessage, GetDiscordObj } = require("./dsUtils");
+const { User, GuildMember, Guild, PermissionFlagsBits, ChannelType, OverwriteType } = require("discord.js");
+const { ReMapMessage, GetDiscordObj, discordFailure } = require("./dsUtils");
 const { CheckServerAuth, CheckAuth, AuthPlayerGuid, CheckPlayerAuth } = require("../auth/utils");
-const { createLogger } = require("../utils");
+const { createLogger, keyFingerprint } = require("../utils");
 const logger = createLogger(global.logger, "discord");
 
 // Short-TTL single-flight cache for channel message reads (see GetMessagesChannel). Discord is read
@@ -42,11 +42,39 @@ const LEGACY_CHANNEL_TYPES = {
     forum: ChannelType.GuildForum
 };
 
+// Old mod builds send discord.js v12 SCREAMING_SNAKE permission names; v14 wants PermissionFlagsBits keys.
+const LEGACY_PERMS = {};
+for (const key of Object.keys(PermissionFlagsBits)) {
+    LEGACY_PERMS[key.replace(/([a-z\d])([A-Z])/g, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").toUpperCase()] = key;
+}
+Object.assign(LEGACY_PERMS, { MANAGE_EMOJIS: "ManageGuildExpressions", USE_PUBLIC_THREADS: "CreatePublicThreads", USE_PRIVATE_THREADS: "CreatePrivateThreads" });
+function normalizePerm(p) { return typeof p === "string" ? (LEGACY_PERMS[p] ?? p) : p; }
+
+// Enforce serialises every field of UChannelOptions, so the mod's "unset" sentinels (parent "",
+// position -1, rateLimitPerUser -1, empty strings) arrive literally and Discord rejects them (400).
+function normalizeChannelOptions(options, guild) {
+    const o = { ...(options || {}) };
+    for (const k of ["parent", "topic", "name"]) if (o[k] === "" || o[k] == null) delete o[k];
+    for (const k of ["position", "rateLimitPerUser"]) if (!(o[k] >= 0)) delete o[k];
+    if (o.nsfw !== true) delete o.nsfw; // a bool has no 'unset': Enforce always sends false, which cleared NSFW on every edit
+    if (Array.isArray(o.permissionOverwrites)) {
+        o.permissionOverwrites = o.permissionOverwrites
+            .filter((ov) => ov && ov.id)
+            .map((ov) => ({ ...ov,
+                // no type -> discord.js must find the id in its user/role cache and throws for an unseen member
+                type: ov.type ?? (guild.roles.cache.has(ov.id) ? OverwriteType.Role : OverwriteType.Member),
+                allow: (ov.allow || []).map(normalizePerm), deny: (ov.deny || []).map(normalizePerm) }));
+    } else {
+        delete o.permissionOverwrites;
+    }
+    return o;
+}
+
 async function CreateChannel(req, res) {
     let RawData = req.body;
     try {
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
-        let options = RawData.Options || {};
+        let options = normalizeChannelOptions(RawData.Options, guild);
         let type = typeof options.type === "string"
             ? (LEGACY_CHANNEL_TYPES[options.type.toLowerCase()] ?? ChannelType.GuildText)
             : options.type;
@@ -58,8 +86,8 @@ async function CreateChannel(req, res) {
         res.status(200);
         res.json({ Status: "Success", Error: "", oid: `${id}` });
     } catch (e) {
-        res.status(400);
-        res.json({ Status: "Error", Error: `${e.message}`, oid: "0" });
+        res.status(200); // Discord-side failures are ordinary outcomes; 4xx is reserved for auth/bad requests
+        res.json({ ...discordFailure(e), oid: "0" });
         logger.error(`Error creating channel "${RawData?.Name}": ${e.message}`, { error: e, rawData: RawData });
     }
 }
@@ -82,7 +110,7 @@ async function DeleteChannel(req, res) {
                     .catch((e) => {
                         logger.error(`Error deleting channel ${id}: ${e.message}`, { error: e, channelId: id, reason });
                         res.status(200);
-                        res.json({ Status: "Error", Error: `${e.message}`, oid: `${id}` });
+                        res.json({ ...discordFailure(e), oid: `${id}` });
                     });
             } else {
                 logger.warn(`Channel ${id} not found for deletion`, { channelId: id, reason });
@@ -96,8 +124,8 @@ async function DeleteChannel(req, res) {
         }
     } catch (e) {
         logger.error(`Error deleting channel ${id}: ${e.message}`, { error: e, channelId: id });
-        res.status(400);
-        res.json({ Status: "Error", Error: `${e.message}`, oid: "0" });
+        res.status(200); // Discord-side failures are ordinary outcomes; 4xx is reserved for auth/bad requests
+        res.json({ ...discordFailure(e), oid: "0" });
     }
 }
 
@@ -107,11 +135,11 @@ async function EditChannel(req, res) {
     try {
         let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
         let reason = RawData.Reason;
-        let options = RawData.Options;
+        let options = normalizeChannelOptions(RawData.Options, guild);
         try {
             let channel = guild.channels.cache.get(id);
             if (channel) {
-                channel.edit(options, reason)
+                channel.edit({ ...options, reason }) // v14 takes reason inside the options object; the 2nd argument was ignored
                     .then(() => {
                         logger.info(`Edited channel ${id} successfully`, { channelId: id, reason, options });
                         res.status(200);
@@ -120,7 +148,7 @@ async function EditChannel(req, res) {
                     .catch((e) => {
                         logger.error(`Error editing channel ${id}: ${e.message}`, { error: e, channelId: id, reason, options });
                         res.status(200);
-                        res.json({ Status: "Error", Error: `${e.message}`, oid: `${id}` });
+                        res.json({ ...discordFailure(e), oid: `${id}` });
                     });
             } else {
                 logger.warn(`Channel ${id} not found for editing`, { channelId: id, reason });
@@ -134,8 +162,8 @@ async function EditChannel(req, res) {
         }
     } catch (e) {
         logger.error(`Error editing channel ${id}: ${e.message}`, { error: e, channelId: id });
-        res.status(400);
-        res.json({ Status: "Error", Error: `${e.message}`, oid: "0" });
+        res.status(200); // Discord-side failures are ordinary outcomes; 4xx is reserved for auth/bad requests
+        res.json({ ...discordFailure(e), oid: "0" });
     }
 }
 
@@ -159,7 +187,9 @@ async function SendMessageChannel(req, res) {
             let data = req.body;
             let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
             let cid = id;
-            let message = data.Message !== undefined ? data.Message : { embeds: [data] };
+            // Force the string shape the DTO defines: a raw player-supplied object would let channel.send read
+            // and upload local files ('files': ['config.json']) or fetch URLs with the bot's credentials.
+            let message = data.Message !== undefined ? { content: String(data.Message) } : { embeds: [data] };
             try {
                 if (!cid) throw new Error("Channel ID is not defined");
                 let channel = guild.channels.cache.get(cid);
@@ -178,6 +208,8 @@ async function SendMessageChannel(req, res) {
                         ]) ?? false;
                     }
                     if (isServerAuth || (isClientAuth && perms)) {
+                        // Players would otherwise post with the bot's mention rights (@everyone/@here/roles).
+                        if (isClientAuth && !channel.permissionsFor(user)?.has(PermissionFlagsBits.MentionEveryone)) message.allowedMentions = { parse: ['users'] };
                         let msg = await channel.send(message);
                         logger.info(`Sent message to channel ${cid} successfully`, { channelId: cid, messageId: msg.id });
                         res.status(200).json({ Status: "Success", Error: "", oid: `${msg.id}` });
@@ -191,14 +223,14 @@ async function SendMessageChannel(req, res) {
                 }
             } catch (e) {
                 logger.error(`Error sending message to channel ${id}: ${e.message}`, { error: e, channelId: id });
-                return res.status(200).json({ Status: "NotFound", Error: `${e.message}`, oid: "0" });
+                return res.status(200).json({ ...discordFailure(e), oid: "0" }); // missing SendMessages / 2000-char overflow are NoPerms / Error, not NotFound
             }
         } catch (e) {
             logger.error(`Error sending message to channel ${id}: ${e.message}`, { error: e, channelId: id });
-            return res.status(400).json({ Status: "Error", Error: `${e.message}`, oid: "0" });
+            return res.status(200).json({ ...discordFailure(e), oid: "0" });
         }
     } else {
-        logger.warn("AUTH ERROR: Invalid auth key", { url: req.url, authKey: auth });
+        logger.warn("AUTH ERROR: Invalid auth key", { url: req.url, authKey: keyFingerprint(auth) });
         return res.status(401).json({ Status: "Error", Error: "Invalid Auth", oid: "0" });
     }
 }
@@ -224,7 +256,8 @@ async function GetMessagesChannel(req, res) {
             let guild = await client.guilds.fetch(global.config.Discord.Guild_Id);
             let cid = id;
             let filter = {};
-            if (RawData.Limit !== undefined && RawData.Limit > 0) { filter.limit = RawData.Limit; }
+            const limit = Math.trunc(Number(RawData.Limit));
+            if (limit > 0) { filter.limit = Math.min(100, limit); } // Discord rejects limit > 100 (50035)
             if (RawData.Before !== undefined && RawData.Before !== "") { filter.before = RawData.Before; }
             if (RawData.After !== undefined && RawData.After !== "") { filter.after = RawData.After; }
             try {
@@ -236,9 +269,9 @@ async function GetMessagesChannel(req, res) {
                     if (isClientAuth) {
                         // v14 removed the SCREAMING_SNAKE permission names - they throw
                         // "Invalid bitfield flag or number". Use the exported flag bits.
+                        // Read path: SendMessages is not required (announcement/rules channels are read-only).
                         perms = channel.permissionsFor(user)?.has([
                             PermissionFlagsBits.ViewChannel,
-                            PermissionFlagsBits.SendMessages,
                             PermissionFlagsBits.ReadMessageHistory
                         ]) ?? false;
                     }
@@ -265,12 +298,12 @@ async function GetMessagesChannel(req, res) {
             } catch (e) {
                 logger.error(`Error fetching messages from channel ${id}: ${e.message}`, { error: e, channelId: id });
                 res.status(200);
-                res.json({ Status: "NotFound", Error: `${e.message}`, Messages: [] });
+                res.json({ ...discordFailure(e), Messages: [] });
             }
         } catch (e) {
             logger.error(`Error getting messages from channel ${id}: ${e.message}`, { error: e, channelId: id });
-            res.status(400);
-            res.json({ Status: "Error", Error: `${e.message}`, Messages: [] });
+            res.status(200);
+            res.json({ ...discordFailure(e), Messages: [] });
         }
     } else {
         logger.warn("AUTH ERROR: Invalid auth key for message fetch", { url: req.url });
@@ -324,12 +357,12 @@ async function InviteChannel(req, res) {
             }
         } catch (e) {
             logger.error(`Error creating invite for channel ${id}: ${e.message}`, { error: e, channelId: id });
-            res.status(200).json({ Status: "Error", Error: `${e.message}`, oid: `${id}` });
+            res.status(200).json({ ...discordFailure(e), oid: `${id}` });
         }
     } catch (e) {
         logger.error(`Error in InviteChannel for channel ${id}: ${e.message}`, { error: e, channelId: id });
-        res.status(400).json({ Status: "Error", Error: `${e.message}`, oid: "0" });
+        res.status(200).json({ ...discordFailure(e), oid: "0" });
     }
 }
 
-module.exports = { CreateChannel, DeleteChannel, EditChannel, SendMessageChannel, GetMessagesChannel, InviteChannel, cachedChannelMessages };
+module.exports = { CreateChannel, DeleteChannel, EditChannel, SendMessageChannel, GetMessagesChannel, InviteChannel, cachedChannelMessages, normalizeChannelOptions };

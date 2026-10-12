@@ -25,8 +25,12 @@
                 - "System" - System Errors
                 - "Database" - Error Connecting to the database
                 - "BadURL" - A bad URL
-                - "Discord" - An error from the discord call
+                - "Discord" - An error from the discord call (or an expired/invalid sign-in session)
                 - "NotSetup" - the discord intergration settings arn't set up on the API
+                - "Restricted" - the player's country is blocked by Restrict_Sign_Up_Countries
+                - "ValidationError" - the Restrict_Sign_Up IP check failed (proxy/hosting IP or lookup error)
+                - "Steam" - the Steam sign-in could not be verified
+                - "SteamMismatch" - the player signed in to Steam with a different account than the link's
     -->
 </head>
 <body>

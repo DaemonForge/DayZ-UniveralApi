@@ -44,7 +44,7 @@
         <% } %>
         <script>
             function login(){
-                window.location.replace(`<%= Login_URL %>`); 
+                window.location.replace(<%- JSON.stringify(Login_URL) %>);
             };
             const fetch_retry = async (url, options, n) => {
                 try {
@@ -55,7 +55,7 @@
                 }
             };
 
-            fetch_retry(`https://api.daemonforge.dev/user/<%= SteamId %>`, {}, 3)
+            fetch_retry("https://api.daemonforge.dev/user/" + <%- JSON.stringify(SteamId) %>, {}, 3)
                 .then(data => data.json()
                     .then( json => resolveID(json) ).catch(e => console.log(e))
                 ).catch(e => console.log(e));

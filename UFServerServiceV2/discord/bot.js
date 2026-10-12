@@ -1,7 +1,6 @@
 const { Client, GatewayIntentBits } = require("discord.js");
 const cluster = require("cluster");
-const os = require("os");
-const {createLogger} = require('../utils');
+const {createLogger, effectiveWorkerCount} = require('../utils');
 const logger = createLogger(global.logger, 'discord');
 global.DISCORDSTATUS = "Pending";
 
@@ -10,7 +9,7 @@ global.DISCORDSTATUS = "Pending";
 // the same bot token. Skip login in the master. (Note: each worker still logs in
 // - true multi-worker Discord needs a single dedicated bot process; run with
 // cpuCount = 1 if you rely heavily on Discord features.)
-const cpuCount = Math.max(1, (global.config && global.config.cpuCount) || os.cpus().length);
+const cpuCount = effectiveWorkerCount(); // 1 whenever the bot is configured (see utils)
 const isClusterMaster = (cluster.isMaster || cluster.isPrimary) && cpuCount > 1 && !global.isElectron;
 
 const intents = [
@@ -23,44 +22,60 @@ const intents = [
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildMessageReactions
 ];
-const client = new Client({ intents });
+// REST deadline: the mod gives up after 30 s, so a Discord stall/rate-limit must fail well before
+// that (defaults were 15 s x 3 retries and an unbounded rate-limit queue). Worst case now is a 10 s
+// rate-limit wait + one 10 s request = 20 s; a rejected call lands in the route's catch as a
+// 200 {Status:"Error"} the client can act on (and retry itself).
+const client = new Client({ intents, rest: { timeout: 10_000, retries: 0, rejectOnRateLimit: (info) => info.timeToReset > 10_000 } });
 
-try {
-    if (isClusterMaster) {
-        logger.debug("Cluster master: skipping Discord bot login (workers handle Discord)");
-    } else if (global.config.Discord?.Bot_Token !== "" && global.config.Discord?.Bot_Token !== undefined){
-        // login() is async - a bad/revoked token rejects later, so the sync
-        // try/catch below can't see it. Catch the rejection explicitly and
-        // move DISCORDSTATUS to "Error" (router.js gates on it) instead of
-        // leaving it stuck on "Pending" with an unhandled rejection.
-        client.login(global.config.Discord.Bot_Token).catch((e) => {
-            logger.warn("Discord Bot login failed", { error: e?.message || e });
-            global.DISCORDSTATUS = "Error";
-        });
-        logger.info("Logging in to discord bot");
-    } else {
-        logger.warn("Discord Bot Token not present you will not be able to use any discord functions");
-        global.DISCORDSTATUS = "Disabled";
-    }
-} catch (e){
-    logger.warn("Discord Bot Token is invalid", { error: e });
-    global.DISCORDSTATUS = "Error";
+let loginAttempt = 0;
+function login(){
+    client.login(global.config.Discord.Bot_Token).then(() => { loginAttempt = 0; }).catch((e) => {
+        global.DISCORDSTATUS = "Error"; // router.js gates on it
+        if (e?.code === 'TokenInvalid'){
+            logger.error("Discord Bot Token is invalid - fix Discord.Bot_Token and restart", { error: e?.message || e });
+            return;
+        }
+        // Network not up yet / Discord outage: retry with backoff instead of staying "Error" until a restart.
+        const delay = Math.min(60_000, 5_000 * 2 ** loginAttempt++);
+        logger.warn("Discord Bot login failed - retrying", { error: e?.message || e, retryInMs: delay });
+        setTimeout(login, delay).unref();
+    });
 }
 
-// Use 'clientReady' instead of deprecated 'ready' event (deprecated in discord.js v14, removed in v15)
+if (isClusterMaster) {
+    logger.debug("Cluster master: skipping Discord bot login (workers handle Discord)");
+} else if (global.config.Discord?.Bot_Token){
+    logger.info("Logging in to discord bot");
+    login();
+} else {
+    logger.warn("Discord Bot Token not present you will not be able to use any discord functions");
+    global.DISCORDSTATUS = "Disabled";
+}
+
+// discord.js v14 event names: 'ready'/'disconnect'/'error' are v12 and never fire on a non-sharded client.
 client.on('clientReady', () => {
     logger.info(`Discord Bot Ready! ${client.user.tag}`, { username: client.user.tag });
     global.DISCORDSTATUS = "Online";
 });
 
-client.on('disconnect', () => {
-    logger.warn(`Bot Disconnected!`, { event: 'disconnect' });
+// Only unrecoverable closes (bad token 4004, disallowed intents 4014...) come through here; transient
+// drops reconnect on their own and report back via shardResume/shardReady.
+client.on('shardDisconnect', (event) => {
+    logger.warn(`Bot Disconnected!`, { code: event?.code });
     global.DISCORDSTATUS = "Disconnected";
 });
+client.on('shardReconnecting', () => logger.info("Discord gateway reconnecting"));
+client.on('shardResume', () => { global.DISCORDSTATUS = "Online"; });
+client.on('shardReady', () => { global.DISCORDSTATUS = "Online"; });
 
-client.on('error', error => {
+client.on('shardError', error => {
     logger.error(`Discord Bot Error`, { error: error.message, stack: error.stack });
-    global.DISCORDSTATUS = "Error";
+});
+// Nothing in 14.26.4 emits 'error' on a non-sharded client, but the AsyncEventEmitter throws on an
+// unhandled one, so keep a logging no-op rather than let a future emit crash the process.
+client.on('error', error => {
+    logger.error(`Discord Client Error`, { error: error?.message || `${error}` });
 });
 
 client.on('warn', warning => {
