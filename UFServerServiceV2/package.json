@@ -6,13 +6,17 @@
   "scripts": {
     "postinstall": "node postinstall.js",
     "start": "electron .",
-    "test": "node test-ai-client.js && node test-messages-cursor.js && node test-query-guard.js && node test-discord-channel-messages.js",
+    "test": "node test-config.js && node test-query-guard.js && node test-ai-client.js && node test-messages-cursor.js && node test-discord-channel-messages.js && node test-object-delete.js && node test-secure-access.js && node test-assistant-purge.js && node test-discord.js && node test-ai.js && node test-msgmisc.js && node test-media.js && node test-datacore.js && node test-desktop.js",
+    "test:smoke": "node test-smoke.js",
+    "check:ai-live": "node check-ai-live.js",
     "dev": "nodemon app.js",
     "build": "dotenv -e .env.trustedsigning -- electron-builder",
     "build:unsigned": "electron-builder -c unsigned.config.js",
     "build:linux": "pkg . --no-bytecode --public --public-packages \"*\" --compress GZip --target node22-linux-x64 --output ../Build/Service/ufserverservice-linux && node -e \"const fs=require('fs');const p=require('path');const{execSync}=require('child_process');fs.writeFileSync('../Build/Service/install.sh',fs.readFileSync('install-linux.sh','utf8').replace(/\\r\\n/g,'\\n'),'utf8');const bd='../Build/Service/bin';fs.mkdirSync(bd,{recursive:true});['ffmpeg','magick'].forEach(f=>{const s=p.join('bin',f);if(fs.existsSync(s))fs.copyFileSync(s,p.join(bd,f))});console.log('Building ufctl...');execSync('npm install && npx @yao-pkg/pkg . --no-bytecode --public --public-packages \\\"*\\\" --compress GZip --targets node22-linux-x64 --output ../Build/Service/ufctl-linux',{stdio:'inherit',cwd:p.resolve(__dirname,'../ufctl')});console.log('ufctl built successfully.');\"",
     "build:all": "npm run build && npm run build:linux",
-    "tunnel": "cloudflared tunnel --config .cloudflared/config.yaml run ufdev"
+    "tunnel": "cloudflared tunnel --config .cloudflared/config.yaml run ufdev",
+    "test:config": "node test-config.js",
+    "test:indexes": "node test-indexes.js"
   },
   "author": "",
   "engines": {

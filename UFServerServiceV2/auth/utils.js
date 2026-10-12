@@ -4,7 +4,7 @@ const {isArray, isObject, createLogger, NormalizeToGUID} = require('../utils')
 const jwt = require('jsonwebtoken');
 const { verify, sign } = jwt;
 const { MongoClient } = require("mongodb");
-const { createHash } = require('crypto');
+const { createHash, timingSafeEqual } = require('crypto');
 
 // Use logger from global object instead of direct import
 const logger = createLogger(global.logger, 'auth');
@@ -222,10 +222,20 @@ async function CheckPlayerAuth(guid, auth){
  * - Returns false if auth is undefined or null
  */
 function CheckServerAuth(auth){
-    if (auth === undefined || auth === null) return false;
-    if (isArray(global.config.ServerAuth) && (global.config.ServerAuth.find(element => element === auth) === auth)) return true;
-    if (!isArray(global.config.ServerAuth) && global.config.ServerAuth === auth) return true;
-    return false; 
+    // ExtractAuthKey assigns '' to requests with no key, so a blank entry in ServerAuth (a
+    // hand-edit, a half-filled settings form) used to grant server auth to everyone.
+    // configLoader filters blank keys too; this guard is the backstop.
+    if (typeof auth !== 'string' || auth.length === 0) return false;
+    const keys = isArray(global.config.ServerAuth) ? global.config.ServerAuth : [global.config.ServerAuth];
+    return keys.some((key) => typeof key === 'string' && key.length > 0 && safeEqual(key, auth));
+}
+
+// Constant-time compare so response timing cannot leak how many leading bytes of a
+// guessed key were right.
+function safeEqual(a, b) {
+    const ab = Buffer.from(a);
+    const bb = Buffer.from(b);
+    return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
 /**

@@ -5,11 +5,13 @@
  */
 
 const path = require('path');
-const { readFileSync, writeFileSync, existsSync, mkdirSync } = require('fs');
+const { readFileSync, existsSync, mkdirSync } = require('fs');
 
 // Set global flags before loading app
 global.isElectron = false;
-global.SAVEPATH = process.env.UF_SAVE_PATH || './';
+// Absolute, with a trailing separator: consumers both path.join() it and concatenate it,
+// and res.sendFile() (icons) rejects relative paths.
+global.SAVEPATH = path.resolve(process.env.UF_SAVE_PATH || './') + path.sep;
 global.APIVERSION = require('./package.json').version;
 global.rootPath = __dirname;
 
@@ -21,7 +23,7 @@ function loadConfigSync() {
     if (!existsSync(configDir)) {
       mkdirSync(configDir, { recursive: true });
     }
-    return JSON.parse(readFileSync(configPath, 'utf-8'));
+    return JSON.parse(readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, ''));
   } catch (err) {
     console.error('Error reading config:', err);
     return {};
@@ -60,12 +62,20 @@ async function renewProxyToken() {
     const res = await fetch(keepaliveUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subdomain: config.Proxy.subdomain, token: config.Proxy.token })
+      body: JSON.stringify({ subdomain: config.Proxy.subdomain, token: config.Proxy.token }),
+      signal: AbortSignal.timeout(15000)
     });
     if (res.ok) {
       (global.logger || console).info('Proxy token renewed successfully.');
-      config.Proxy.lastRenew = new Date().toISOString();
-      writeFileSync(path.join(global.SAVEPATH, 'config.json'), JSON.stringify(config, null, 2));
+      // Re-read and patch only lastRenew: the copy read before the fetch may be stale, and a
+      // config that lost its Proxy block in the meantime must not be rewritten from memory.
+      const lastRenew = new Date().toISOString();
+      const fresh = loadConfigSync();
+      if (fresh.Proxy && fresh.Proxy.subdomain) {
+        fresh.Proxy = { ...fresh.Proxy, lastRenew };
+        require('./configLoader').writeConfigAtomic(fresh);
+      }
+      if (global.config && global.config.Proxy) global.config.Proxy.lastRenew = lastRenew;
     } else {
       const text = await res.text();
       (global.logger || console).error('Failed to renew proxy token: ' + text);
@@ -81,7 +91,11 @@ function startProxyAutoRenew() {
 }
 
 // --------------- Graceful shutdown ---------------
+let shuttingDown = false;
 async function gracefulShutdown(signal) {
+  if (shuttingDown) return; // a second Ctrl-C while hooks run must not re-enter
+  shuttingDown = true;
+  global.UF_SHUTTING_DOWN = true; // tells the cluster primary not to respawn exiting workers
   const cluster = require('cluster');
   const isPrimary = cluster.isMaster || cluster.isPrimary;
 
@@ -89,6 +103,11 @@ async function gracefulShutdown(signal) {
   if (isPrimary) {
     console.log(`\nReceived ${signal}. Shutting down gracefully...`);
   }
+
+  // Flush module state (entropy pool etc.) before the pool and the process go away.
+  try {
+    await require('./utils').runShutdownHooks();
+  } catch (_) { /* hooks log their own failures */ }
 
   // Stop cloudflared tunnel & update checks (only set in primary)
   try {

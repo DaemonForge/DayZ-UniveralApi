@@ -24,9 +24,17 @@ async function connect() {
     minPoolSize: 2,
     maxIdleTimeMS: 60000,
     serverSelectionTimeoutMS: 5000,
-    socketTimeoutMS: 45000
+    // Game requests: the mod gives up after 30 s, so a stalled operation must fail inside that.
+    // Index builds and other long maintenance work use getMaintenanceDb() instead.
+    socketTimeoutMS: 25000
   });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (e) {
+    // A failed connect leaves topology monitors alive; without this every reconnect attempt leaks one.
+    await client.close().catch(() => {});
+    throw e;
+  }
   _client = client;
   _db = client.db(global.config.DB);
   _lastCheck = Date.now();
@@ -70,11 +78,22 @@ async function getDb() {
       return _db;
     }
     const client = _client;
+    let timedOut = false;
     try {
-      await _db.command({ ping: 1 });
+      // A black-holed server would otherwise hold the route for socketTimeoutMS (25 s); a
+      // liveness probe gets 5 s. A query that stalls mid-flight is cut at socketTimeoutMS.
+      await Promise.race([
+        _db.command({ ping: 1 }),
+        new Promise((_, reject) => setTimeout(() => { timedOut = true; reject(new Error('ping timed out')); }, 5000).unref())
+      ]);
       _lastCheck = Date.now();
       return _db;
     } catch (e) {
+      // The timer also fires when every pooled connection is busy with slow queries: fail THIS
+      // caller fast but leave the pool alone - closing it kills the healthy in-flight operations
+      // and reports already-applied writes as errors (the mod then retries them). A dead server
+      // is noticed by the driver's own monitor; only a ping the driver itself rejected resets.
+      if (timedOut) throw e;
       logger.warn("MongoDB connection lost, reconnecting...", { error: e.message });
       await resetPool(client);
       // fall through to the single-flight reconnect below
@@ -110,4 +129,34 @@ async function closeDb() {
   _connectionPromise = null;
 }
 
-module.exports = { getDb, closeDb };
+// Index builds, V1 migrations, embedding backfills and desktop admin scans can legitimately run
+// for minutes: a small separate pool without the game pool's 25 s socket limit.
+let _maintClient = null;
+let _maintPromise = null;
+function getMaintenanceDb() {
+  if (!_maintPromise) {
+    const client = new MongoClient(global.config.DBServer, {
+      maxPoolSize: 2,
+      minPoolSize: 0,
+      maxIdleTimeMS: 60000,
+      serverSelectionTimeoutMS: 5000,
+      socketTimeoutMS: 0
+    });
+    _maintPromise = client.connect().then(
+      () => { _maintClient = client; return client.db(global.config.DB); },
+      async (e) => { _maintPromise = null; await client.close().catch(() => {}); throw e; }
+    );
+  }
+  return _maintPromise;
+}
+
+const closeGameDb = closeDb;
+async function closeAll() {
+  await closeGameDb();
+  const maint = _maintClient;
+  _maintClient = null;
+  _maintPromise = null;
+  if (maint) await maint.close().catch(() => {});
+}
+
+module.exports = { getDb, getMaintenanceDb, closeDb: closeAll };

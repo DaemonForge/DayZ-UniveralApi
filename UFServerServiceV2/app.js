@@ -57,16 +57,14 @@ const express = require('express');
 const favicon = require('serve-favicon');
 const { existsSync, readFileSync, mkdirSync, writeFileSync } = require('fs');
 const https = require('https');
+const tls = require('tls');
 const { json } = require('body-parser');
 const DefaultCert = require('./defaultkeys.json');
 const cluster = require('cluster');
 const path = require('path');
-const os = require('os');
-const RateLimit = require('express-rate-limit');
-
 
 // Import utility functions
-const { isArray, CheckRecentVersion, CheckIndexes, ExtractAuthKey, getClientIp } = require('./utils');
+const { CheckRecentVersion, CheckIndexes, ExtractAuthKey, GenerateLimiter } = require('./utils');
 
 // fetch is a Node global (>=18); no polyfill needed. Fail loudly if run on an
 // unsupported runtime rather than silently missing HTTP capability.
@@ -74,8 +72,11 @@ if (typeof global.fetch !== 'function') {
   throw new Error('global fetch is unavailable - Node.js 18+ is required');
 }
 
-// Determine CPU count for clustering
-const totalCPUs = Math.max(1, global.config.cpuCount || os.cpus().length);
+// Worker count (normalized by configLoader: absent -> 1, <= 0 -> every core)
+const totalCPUs = require('./utils').effectiveWorkerCount(global.config);
+if (totalCPUs < (global.config.cpuCount || 1) && (cluster.isMaster || cluster.isPrimary)) {
+  logger.warn('[App] Running ONE worker process: Let\'s Encrypt and the Discord bot must not run in several workers', { cpuCount: global.config.cpuCount });
+}
 
 // Import route handlers
 logger.debug('[App] Importing route handlers...');
@@ -83,6 +84,7 @@ const RouterItem = require('./controllers/object');
 const RouterPlayer = require('./controllers/player');
 const RouterGlobals = require('./controllers/global');
 const RouterAuth = require('./auth/controller');
+const { CheckServerAuth, AuthPlayerGuid } = require('./auth/utils');
 const RouterStatus = require('./controllers/status');
 const RouterLogger = require('./controllers/logger');
 const RouterDiscordConnector = require('./discord/router');
@@ -139,27 +141,21 @@ function collectValidHostnames(primary, extras = []) {
 }
 
 /**
- * Configure rate limiting for API protection
+ * Body parsers, hoisted (a fresh json() parser used to be built on every request). The
+ * limit is tiered by what the caller has proven: anyone may send 64 KB, a caller presenting
+ * some auth-key (a player JWT) 1 MB, and only a valid server key gets the full MaxBodySize.
+ * Before, an unauthenticated POST made the service buffer and parse a 32 MB body - or a
+ * gzip bomb, body-parser inflates by default - before any auth check ran. The mod never
+ * sends compressed bodies, so inflate is off.
  */
-const limiter = RateLimit({
-  windowMs: 10 * 1000, // 10 seconds window
-  limit: global.config.RequestLimit || 500, // Max requests per window
-  message: '{ "Status": "Error", "Error": "RateLimited" }',
-  standardHeaders: 'draft-7', // Use recommended draft-7 standard headers
-  keyGenerator: (req) => getClientIp(req),
-  handler: (request, response, next, options) => {
-    if (request.rateLimit.used === request.rateLimit.limit + 1) {
-      logger.warn('[WebServer] RateLimit reached - possible DDoS attack or need to increase request limit', { ip: getClientIp(request) });
-    }
-    response.status(options.statusCode).send(options.message);
-  },
-  skip: (req) => {
-    // Skip rate limiting for whitelisted IPs
-    const ip = getClientIp(req);
-    const whitelist = global.config.RateLimitWhiteList;
-    return ip && whitelist && isArray(whitelist) && whitelist.includes(ip);
-  }
-});
+const JSON_PARSER_ANON = json({ limit: '64kb', inflate: false });
+const JSON_PARSER_PLAYER = json({ limit: '1mb', inflate: false });
+const JSON_PARSER_SERVER = json({ limit: global.config.MaxBodySize || '32mb', inflate: false });
+
+/**
+ * Configure rate limiting for API protection (same keying/whitelist as every per-route limiter)
+ */
+const limiter = GenerateLimiter(global.config.RequestLimit || 500, 10);
 
 /**
  * Initialize and configure the Express application
@@ -167,26 +163,37 @@ const limiter = RateLimit({
  */
 function createExpressApp() {
   const app = express();
+  app.disable('x-powered-by');
 
   // Apply middleware
   app.use(limiter);
   app.use(ExtractAuthKey);
 
-  // Configure JSON parser with extended size limit
   app.use((req, res, next) => {
-    json({
-      limit: global.config.MaxBodySize || '32mb'
-    })(req, res, (err) => {
+    const key = req.headers['auth-key'];
+    // /Logger stays at the anonymous tier for non-server callers: mod log bodies are < 1 KB and the
+    // controller fans /Many out into the Logs collection, so a player token must not buy 1 MB there.
+    // The player tier needs a token that VERIFIES (synchronous jwt check): any non-empty auth-key
+    // string used to buy the 1 MB tier before the 401.
+    const parser = CheckServerAuth(key) ? JSON_PARSER_SERVER
+      : (key && !req.path.toLowerCase().startsWith("/logger/") && AuthPlayerGuid(key, true)) ? JSON_PARSER_PLAYER : JSON_PARSER_ANON;
+    parser(req, res, (err) => {
       if (err) {
-        logger.error('[WebServer] Bad Request', { url: req.url, error: err.message });
-        res.status(400).json({ Status: "error", Error: `Bad Request ${err}` });
-        return;
+        if (err.status === 413) return res.status(413).json({ Status: "Error", Error: "TooLarge" });
+        logger.warn('[WebServer] Bad Request', { url: req.url, error: err.message });
+        return res.status(400).json({ Status: "Error", Error: `Bad Request ${err.message}` });
+      }
+      // A body the JSON parsers did not take (text/plain with a separate auth-key header) left
+      // req.body undefined and Save routes stored null over the document. Multipart is multer's.
+      const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'];
+      if (req.body === undefined && hasBody && !/^multipart\//i.test(req.headers['content-type'] || '')) {
+        return res.status(400).json({ Status: "Error", Error: "Bad Request: JSON body required" });
       }
       next();
     });
   });
 
-  const faviconFile = path.join(global.SAVEPATH, 'templates', 'favicon.ico');
+  const faviconFile = path.resolve(global.SAVEPATH, 'templates', 'favicon.ico');
   const defaultFavicon = path.join(__dirname, 'public', 'favicon.ico');
   const faviconPath = existsSync(faviconFile) ? faviconFile : defaultFavicon;
   app.use(favicon(faviconPath));
@@ -211,19 +218,19 @@ function createExpressApp() {
   app.use('/ModSettings', ModSettingsRouter);
   app.use('/Translate', TranslateRouter);
   
-  const iconFile = path.join(global.SAVEPATH, 'templates', 'icon.png');
+  const iconFile = path.resolve(global.SAVEPATH, 'templates', 'icon.png');
   const defaultIcon = path.join(__dirname, 'public', 'icon.png');
   const iconPath = existsSync(iconFile) ? iconFile : defaultIcon;
   app.get('/icon.png', (req, res) => {
     logger.debug(`[WebServer] Icon requested sending ${iconPath}`, { url: req.url, ip: req.ip });
-    res.sendFile(iconPath);
+    res.sendFile(iconPath, { dotfiles: 'allow' });
   });
-  const iconsvgFile = path.join(global.SAVEPATH, 'templates', 'icon.svg');
+  const iconsvgFile = path.resolve(global.SAVEPATH, 'templates', 'icon.svg');
   const defaultsvgIcon = path.join(__dirname, 'public', 'icon.svg');
   const iconsvgPath = existsSync(iconsvgFile) ? iconsvgFile : defaultsvgIcon;
   app.get('/icon.svg', (req, res) => {
     logger.debug(`[WebServer] Icon requested sending ${iconsvgPath}`, { url: req.url, ip: req.ip });
-    res.sendFile(iconsvgPath);
+    res.sendFile(iconsvgPath, { dotfiles: 'allow' });
   });
   
   // Handle invalid routes
@@ -232,6 +239,17 @@ function createExpressApp() {
       logger.debug(`[WebServer] Invalid URL requested ${req.url}`, { url: req.url, ip: req.ip });
     }
     res.status(501).json({ Status: "Error", Error: "Requested bad URL" });
+  });
+
+  // Final error handler. Without one, Express answers a throwing route with its default
+  // HTML page - a stack trace in development - and the mod's JSON reader fails on it.
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    logger.warn('[WebServer] Request error', { url: req.url, error: err.message, status: err.status || err.statusCode });
+    if (res.headersSent) return next(err);
+    const status = err.status || err.statusCode;
+    res.status(status >= 400 && status < 600 ? status : 500)
+      .json({ Status: 'Error', Error: err.expose ? err.message : 'Server error' });
   });
   
   return app;
@@ -329,13 +347,33 @@ async function loadCertificates() {
   }
 }
 
+// A listener that fails to bind (EADDRINUSE, EACCES on :443) used to leave a headless
+// process alive and serving nothing, which neither systemd nor the cluster primary would
+// ever restart. Exit so the supervisor retries; Electron keeps its tray UI.
+function onListenError(label, e) {
+  logger.error(label, { error: e.message, code: e.code, stack: e.stack });
+  if (!global.isElectron) { setTimeout(() => process.exit(1), 250); return; }
+  // Under Electron the single-instance lock cannot see a headless bin.js on the same port: keep
+  // going and the desktop copy would log the Discord bot in and start cloudflared beside it,
+  // while the tray probe reports the OTHER process as Online. Say so and quit.
+  try {
+    const { app, dialog } = require('electron');
+    dialog.showErrorBox('Universal Framework Service', `${label}: ${e.message}
+
+Another service instance is probably listening on this port. Stop it (or change Port in config.json) and start the app again.`);
+    app.exit(1);
+  } catch (_) { /* not running inside Electron after all */ }
+}
+
 /**
  * Start the web server with appropriate SSL configuration
  */
 async function startWebServer() {
   const webapp = createExpressApp();
   const port = process.env.PORT || global.config.Port || 8443;
-  const ip = global.config.IP || "0.0.0.0";
+  // The default 0.0.0.0 means "every address": listening without a host binds "::" which also
+  // accepts IPv4 (as the pre-V2 service did). A specific IP still binds only that address.
+  const ip = (!global.config.IP || global.config.IP === "0.0.0.0") ? undefined : global.config.IP;
   const packageAgent = `${packageMetadata.name || 'UniversalFrameworkService'}/${global.APIVERSION || packageMetadata.version || '0.0.0'}`;
 
   // Check if Let's Encrypt is enabled
@@ -471,41 +509,31 @@ async function startWebServer() {
       const fallbackCerts = await loadCertificates();
       const letsEncryptHostsSet = new Set(letsEncryptHosts.map(h => h.toLowerCase()));
 
-      // Greenlock's httpsServer() mutates the secureOpts we pass in, installing its
-      // own SNICallback. By keeping a reference to the opts object, we can grab that
-      // callback after the call and wrap it with our localhost fallback logic.
-      const secureOpts = {
-        key: fallbackCerts.key,
-        cert: fallbackCerts.cert
-      };
+      // greenlock's httpsServer() assigns its own SNICallback onto the secureOpts we pass
+      // in, right before it calls https.createServer(). A setter captures that callback and
+      // the getter hands Node a wrapper that answers localhost / non-LE names with the
+      // fallback cert instead of greenlock's INVALID_HOSTNAME error (the Electron tray polls
+      // https://localhost). The getter reads as undefined until greenlock has assigned, so
+      // its "ignoring the given SNICallback" branch never fires. The previous approach called
+      // setSecureContext({ SNICallback }) after construction, which Node ignores.
+      const fallbackCtx = tls.createSecureContext({ key: fallbackCerts.key, cert: fallbackCerts.cert });
+      let greenlockSNI = null;
+      const secureOpts = { key: fallbackCerts.key, cert: fallbackCerts.cert };
+      Object.defineProperty(secureOpts, 'SNICallback', {
+        enumerable: true,
+        configurable: true,
+        set(fn) { greenlockSNI = fn; },
+        get() {
+          if (!greenlockSNI) return undefined;
+          return (servername, cb) => {
+            const hostname = (servername || '').toLowerCase();
+            if (hostname === 'localhost' || hostname === '127.0.0.1' || !letsEncryptHostsSet.has(hostname)) return cb(null, fallbackCtx);
+            return greenlockSNI(servername, cb);
+          };
+        }
+      });
 
       const greenlockHttpsServer = glx.httpsServer(secureOpts, webapp);
-
-      // Greenlock's wrapDefaultSniCallback() sets secureOpts.SNICallback in-place
-      const greenlockSNI = secureOpts.SNICallback || null;
-
-      if (greenlockSNI) {
-        const tls = require('tls');
-        const fallbackCtx = tls.createSecureContext({
-          key: fallbackCerts.key,
-          cert: fallbackCerts.cert
-        });
-
-        // Replace the SNI callback on the actual server's secure context
-        // so localhost/non-LE hostnames get the fallback cert
-        greenlockHttpsServer.setSecureContext({
-          SNICallback: (servername, cb) => {
-            const hostname = (servername || '').toLowerCase();
-            if (hostname === 'localhost' || hostname === '127.0.0.1' || !letsEncryptHostsSet.has(hostname)) {
-              cb(null, fallbackCtx);
-            } else {
-              greenlockSNI(servername, cb);
-            }
-          },
-          key: fallbackCerts.key,
-          cert: fallbackCerts.cert
-        });
-      }
 
       greenlockHttpsServer.listen(port, ip, function() {
         logger.info("[WebServer] Server started", { 
@@ -515,9 +543,7 @@ async function startWebServer() {
         });
       });
       
-      greenlockHttpsServer.on('error', function(e) {
-        logger.error("[WebServer] HTTPS server error", { error: e.message, stack: e.stack });
-      });
+      greenlockHttpsServer.on('error', (e) => onListenError('[WebServer] HTTPS server error', e));
 
       // Also listen on port 80 for ACME challenges
       const httpServer = glx.httpServer(function(req, res) {
@@ -534,21 +560,16 @@ async function startWebServer() {
         });
       });
       
-      httpServer.on('error', function(e) {
-        logger.error("[WebServer] HTTP server error", { error: e.message, stack: e.stack });
-      });
+      httpServer.on('error', (e) => onListenError('[WebServer] HTTP server error', e));
     }
   } else {
     const certificates = await loadCertificates();
-    logger.info('[WebServer] Starting HTTPS server with bundled certificates', { port, address: ip });
+    logger.info('[WebServer] Starting HTTPS server with bundled certificates', { port, address: ip || 'all IPv4 + IPv6 addresses' });
     const server = https.createServer(certificates, webapp)
-      .listen(port, function() {
-        logger.info("[App] API Webservice started", { port, address: ip });
+      .listen(port, ip, function() {
+        logger.info("[App] API Webservice started", { port, address: ip || 'all IPv4 + IPv6 addresses' });
       });
-    
-    server.on('error', function(e) {
-      logger.error("[WebServer] Server error", { error: e.message, stack: e.stack });
-    });
+    server.on('error', (e) => onListenError('[WebServer] Server error', e));
   }
 }
 
@@ -569,27 +590,32 @@ function Start(isElectron = false) {
   if (cluster.isMaster && totalCPUs > 1 && !isElectron) {
     logger.info("[App] Starting server in cluster mode", { workers: totalCPUs });
     
-    // Fork worker processes
-    for (let i = 0; i < totalCPUs; i++) {
-      cluster.fork();
-    }
-    
-    // Restart worker if it crashes
-    cluster.on('exit', (worker, code, signal) => {
-      logger.warn("[App] Worker died, restarting", { 
-        workerId: worker.id, 
-        exitCode: code, 
-        signal 
-      });
-      cluster.fork();
+    // Indexes and the V1 data migration land before any worker listens (a V1 object read in the
+    // gap would be saved back as defaults and orphan its data). A down DB is retried by CheckIndexes.
+    CheckIndexes().catch(() => {}).then(() => {
+      for (let i = 0; i < totalCPUs; i++) {
+        cluster.fork();
+      }
     });
     
+    // Restart a crashed worker with exponential backoff (1 s -> 32 s, reset once a worker
+    // listens again). The unconditional immediate re-fork turned a deterministic boot
+    // failure into a CPU-pinning fork loop, and respawned workers the primary itself was
+    // shutting down.
+    let crashes = 0;
+    cluster.on('listening', () => { crashes = 0; });
+    cluster.on('exit', (worker, code, signal) => {
+      if (worker.exitedAfterDisconnect || global.UF_SHUTTING_DOWN) return;
+      const delay = Math.min(30000, 1000 * 2 ** Math.min(crashes++, 5));
+      logger.warn("[App] Worker died, restarting", { workerId: worker.id, exitCode: code, signal, retryInMs: delay });
+      setTimeout(() => cluster.fork(), delay);
+    });
+
     // Check for updates and DB indexes in master process
     if (global.config?.CheckForNewVersion) {
       CheckRecentVersion();
     }
-    // Master handles one-time DB index + KB setup
-    setTimeout(CheckIndexes, 1000);
+    // (indexes + V1 migration ran before the workers were forked)
     const { ensureAllKBIndexes: ensureKB, ensureAllEmbeddings: ensureEmb } = require('./models/kb');
     setTimeout(ensureKB, 2000);
     const { ensureModSettingsIndexes } = require('./models/modSettings');
@@ -606,7 +632,10 @@ function Start(isElectron = false) {
     }, 5000);
   } else {
     // Single process mode (worker or single-CPU)
-    startWebServer().catch(err => {
+    // Indexes and the V1 data migration land before the first request is served (see cluster
+    // branch); a down DB is retried by CheckIndexes while the service runs.
+    const prepare = (totalCPUs <= 1 || isElectron) ? CheckIndexes().catch(() => {}) : Promise.resolve();
+    prepare.then(() => startWebServer()).catch(err => {
       logger.error('[WebServer] Failed to start web server', { error: err.message, stack: err.stack });
     });
 
@@ -620,8 +649,6 @@ function Start(isElectron = false) {
       if (global.config?.CheckForNewVersion) {
         CheckRecentVersion();
       }
-      // Single-process: handle one-time DB index + KB setup here
-      setTimeout(CheckIndexes, 1000);
       const { ensureAllKBIndexes, ensureAllEmbeddings } = require('./models/kb');
       setTimeout(ensureAllKBIndexes, 2000);
       const { ensureModSettingsIndexes: ensureModSettingsIdx } = require('./models/modSettings');

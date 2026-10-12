@@ -5,3 +5,5 @@ dayzwebservice-macos
 dayzwebservice-win.exe
 QnAMaker.json
 logs
+bin/uf-*
+audioCache

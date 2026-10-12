@@ -1,13 +1,14 @@
 {
   "DBServer": "mongodb://localhost:27017",
   "DB": "DayZ",
-  "CreateIndexes": false,
   "IP": "0.0.0.0",
   "Port": 443,
+  "LogRetentionDays": 30,
   "RateLimitWhiteList": [
     "127.0.0.1"
   ],
   "TrustProxyHeaders": false,
+    "TrustedProxies": [],
   "MaxBodySize": "32mb",
   "ServerAuth": [
   ],
@@ -24,9 +25,7 @@
     "Restrict_Sign_Up": false,
     "Required_Role": "",
     "BlackList_Role": "",
-    "Restrict_Sign_Up_Countries": [
-      "CN"
-    ]
+    "Restrict_Sign_Up_Countries": []
   },
   "OpenAIApi": {
     "ApiKey": "",
@@ -35,8 +34,6 @@
     "EmbeddingModel": "",
     "enablePromptProtection": true
   },
-  "LogToFile": false,
-  "CheckForNewVersion": false,
   "LetsEncypt": {
     "Enabled": false,
     "Domain": "yourdomain.com",

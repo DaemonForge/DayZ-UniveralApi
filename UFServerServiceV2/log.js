@@ -21,22 +21,40 @@ const DailyRotateFile = require('winston-daily-rotate-file');
 const { Writable } = require('stream');
 
 /**
- * Reads the operator-configured LogLevel straight from config.json.
+ * Reads the operator's LogLevel and LogToFile straight from config.json.
  * The logger is initialized BEFORE configLoader runs (global.config is still
- * undefined at that point), so reading global.config?.LogLevel here always
- * yielded undefined and pinned packaged builds to 'info'. SAVEPATH is already
- * set by the time this runs, so we read the file directly.
- * @returns {string|null} A non-empty LogLevel string, or null.
+ * undefined at that point), so reading global.config here always yielded
+ * undefined. SAVEPATH is already set by the time this runs, so read the file.
+ * @returns {{ level: string|null, logToFile: boolean }}
  */
-function readConfiguredLogLevel() {
+function readLogConfig() {
   try {
     const cfgPath = path.join(global.SAVEPATH || '.', 'config.json');
-    const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    return (typeof raw.LogLevel === 'string' && raw.LogLevel.trim()) ? raw.LogLevel.trim() : null;
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+    const v = raw.LogToFile;
+    return {
+      // winston drops EVERY line (errors included) for an unknown level such as "Debug" or "trace".
+      level: (() => {
+        const l = typeof raw.LogLevel === 'string' ? raw.LogLevel.trim().toLowerCase() : '';
+        return ['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'].includes(l) ? l : null;
+      })(),
+      // same contract as configLoader.toBool(x, true): absent means on, "false"/0/no/off means off
+      logToFile: !(v === false || v === 0 || (typeof v === 'string' && ['false', '0', 'no', 'off'].includes(v.trim().toLowerCase())))
+    };
   } catch (_) {
-    return null;
+    return { level: null, logToFile: true };
   }
 }
+
+// winston's json() serializes an Error-valued meta field as {} (its properties are
+// non-enumerable), so `logger.error('x', { error: err })` lost the message and stack.
+const errorMeta = winston.format((info) => {
+  for (const key of Object.keys(info)) {
+    const v = info[key];
+    if (v instanceof Error) info[key] = { message: v.message, code: v.code, stack: v.stack };
+  }
+  return info;
+});
 
 /**
  * Initializes and configures the Winston logger
@@ -68,7 +86,7 @@ function initializeLogger() {
   // - Packaged Electron app or pkg binary: use config or default to 'info'
   // process.defaultApp is true when running `electron .` (dev), undefined in packaged builds
   const isPackaged = Boolean(process.pkg || (process.versions?.electron && !process.defaultApp));
-  const configuredLevel = readConfiguredLogLevel();
+  const { level: configuredLevel, logToFile } = readLogConfig();
   const logLevel = isPackaged ? (configuredLevel || 'info') : (configuredLevel || 'debug');
 
   console.log(`Log level set to: ${logLevel}`); // Log the determined log level
@@ -77,6 +95,7 @@ function initializeLogger() {
     level: logLevel,
     // Configure default log format with timestamp and JSON structure
     format: winston.format.combine(
+      errorMeta(),
       winston.format.timestamp({ format: () => new Date().toLocaleString() }),
       winston.format.json()
     ),
@@ -92,8 +111,8 @@ function initializeLogger() {
     ]
   });
 
-  // Add a daily rotating file transport
-  logger.add(new DailyRotateFile({
+  // Add a daily rotating file transport unless the operator turned LogToFile off
+  if (logToFile) logger.add(new DailyRotateFile({
     filename: path.join(savePath, 'logs', 'UF-%DATE%.log'),
     datePattern: 'YYYY-MM-DD',
     zippedArchive: false,

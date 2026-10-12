@@ -28,9 +28,16 @@ assert.strictEqual(findDangerousQueryOperator({ $expr: { $function: { body: 'x',
 assert.strictEqual(findDangerousQueryOperator({ $group: { total: { $accumulator: {} } } }), '$accumulator');
 assert.strictEqual(findDangerousQueryOperator([{ a: 1 }, { b: { $where: 'y' } }]), '$where');
 
-// Depth guard: deep-but-clean returns null and does not throw.
+// Deep nesting: deep-but-clean returns null and does not throw ...
 let deep = { v: 1 };
 for (let i = 0; i < 500; i++) deep = { nested: deep };
 assert.strictEqual(findDangerousQueryOperator(deep), null);
+// ... and depth is no hiding place (the old recursive walker gave up at 100 levels and reported "clean").
+let buried = { $where: 'this.a==1' };
+for (let i = 0; i < 500; i++) buried = { nested: buried };
+assert.strictEqual(findDangerousQueryOperator(buried), '$where');
+let buriedInArrays = { $function: {} };
+for (let i = 0; i < 500; i++) buriedInArrays = { $or: [{ ok: 1 }, buriedInArrays] };
+assert.strictEqual(findDangerousQueryOperator(buriedInArrays), '$function');
 
 console.log('query-guard self-check passed');
