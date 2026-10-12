@@ -1,7 +1,7 @@
 // models/modSettings.js
 // MongoDB data access layer for Mod Settings (custom HTML setting pages uploaded by mods)
 
-const { MongoClient } = require("mongodb");
+const { getDb } = require("./db");
 const { createLogger } = require("../utils");
 
 const logger = createLogger(global.logger, "db.modSettings");
@@ -9,14 +9,11 @@ const logger = createLogger(global.logger, "db.modSettings");
 const COLLECTION = "ModSettings";
 
 /**
- * Connect to MongoDB and return { client, collection } for the ModSettings collection.
+ * The ModSettings collection on the shared pool (models/db). The old per-call
+ * `new MongoClient` + close paid a full handshake on every request.
  */
-async function getClientAndCollection() {
-  const client = new MongoClient(global.config.DBServer);
-  await client.connect();
-  const db = client.db(global.config.DB);
-  const collection = db.collection(COLLECTION);
-  return { client, collection };
+async function getCollection() {
+  return (await getDb()).collection(COLLECTION);
 }
 
 /**
@@ -24,17 +21,13 @@ async function getClientAndCollection() {
  * Returns an array of { modId, modName, author, updatedAt }.
  */
 async function listModSettings() {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const docs = await collection
-      .find({}, { projection: { modId: 1, modName: 1, author: 1, updatedAt: 1, _id: 0 } })
-      .sort({ modName: 1 })
-      .toArray();
-    logger.info("[ModSettings] Listed mod settings", { count: docs.length });
-    return docs;
-  } finally {
-    await client.close();
-  }
+  const collection = await getCollection();
+  const docs = await collection
+    .find({}, { projection: { modId: 1, modName: 1, author: 1, updatedAt: 1, _id: 0 } })
+    .sort({ modName: 1 })
+    .toArray();
+  logger.info("[ModSettings] Listed mod settings", { count: docs.length });
+  return docs;
 }
 
 /**
@@ -42,18 +35,14 @@ async function listModSettings() {
  * Returns the full document including the HTML template.
  */
 async function getModSettings(modId) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const doc = await collection.findOne({ modId }, { projection: { _id: 0 } });
-    if (doc) {
-      logger.info("[ModSettings] Retrieved settings page", { modId });
-    } else {
-      logger.warn("[ModSettings] Settings page not found", { modId });
-    }
-    return doc;
-  } finally {
-    await client.close();
+  const collection = await getCollection();
+  const doc = await collection.findOne({ modId }, { projection: { _id: 0 } });
+  if (doc) {
+    logger.info("[ModSettings] Retrieved settings page", { modId });
+  } else {
+    logger.warn("[ModSettings] Settings page not found", { modId });
   }
+  return doc;
 }
 
 /**
@@ -68,30 +57,26 @@ async function getModSettings(modId) {
  * @returns {object} The upserted document (without _id)
  */
 async function upsertModSettings(modId, payload) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const now = new Date();
-    const doc = {
-      modId,
-      modName: payload.modName || modId,
-      author: payload.author || "",
-      template: payload.template || "",
-      globals: Array.isArray(payload.globals) ? payload.globals : [],
-      updatedAt: now,
-    };
+  const collection = await getCollection();
+  const now = new Date();
+  const doc = {
+    modId,
+    modName: payload.modName || modId,
+    author: payload.author || "",
+    template: payload.template || "",
+    globals: Array.isArray(payload.globals) ? payload.globals : [],
+    updatedAt: now,
+  };
 
-    const result = await collection.updateOne(
-      { modId },
-      { $set: doc, $setOnInsert: { createdAt: now } },
-      { upsert: true }
-    );
+  const result = await collection.updateOne(
+    { modId },
+    { $set: doc, $setOnInsert: { createdAt: now } },
+    { upsert: true }
+  );
 
-    const action = result.upsertedCount > 0 ? "created" : "updated";
-    logger.info(`[ModSettings] ${action} settings page '${doc.modName}' (modId: ${modId}, author: ${doc.author || 'none'}, globals: ${doc.globals.length}, template: ${doc.template.length} chars)`, { modId, modName: doc.modName, action });
-    return { ...doc, action };
-  } finally {
-    await client.close();
-  }
+  const action = result.upsertedCount > 0 ? "created" : "updated";
+  logger.info(`[ModSettings] ${action} settings page '${doc.modName}' (modId: ${modId}, author: ${doc.author || 'none'}, globals: ${doc.globals.length}, template: ${doc.template.length} chars)`, { modId, modName: doc.modName, action });
+  return { ...doc, action };
 }
 
 /**
@@ -100,32 +85,26 @@ async function upsertModSettings(modId, payload) {
  * @returns {boolean} true if deleted, false if not found
  */
 async function deleteModSettings(modId) {
-  const { client, collection } = await getClientAndCollection();
-  try {
-    const result = await collection.deleteOne({ modId });
-    if (result.deletedCount > 0) {
-      logger.info("[ModSettings] Deleted settings page", { modId });
-      return true;
-    }
-    logger.warn("[ModSettings] Delete target not found", { modId });
-    return false;
-  } finally {
-    await client.close();
+  const collection = await getCollection();
+  const result = await collection.deleteOne({ modId });
+  if (result.deletedCount > 0) {
+    logger.info("[ModSettings] Deleted settings page", { modId });
+    return true;
   }
+  logger.warn("[ModSettings] Delete target not found", { modId });
+  return false;
 }
 
 /**
  * Ensure indexes exist on the ModSettings collection.
  */
 async function ensureModSettingsIndexes() {
-  const { client, collection } = await getClientAndCollection();
   try {
+    const collection = await getCollection();
     await collection.createIndex({ modId: 1 }, { unique: true });
     logger.info("[ModSettings] Indexes ensured");
   } catch (err) {
     logger.warn("[ModSettings] Index creation warning", { error: err.message });
-  } finally {
-    await client.close();
   }
 }
 

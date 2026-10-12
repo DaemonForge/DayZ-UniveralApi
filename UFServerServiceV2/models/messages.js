@@ -15,9 +15,25 @@
  * Uses the application's MongoDB connection style with connection pooling.
  */
 
+const { BSON, ObjectId } = require('mongodb');
 const { createLogger } = require('../utils');
 const { getDb } = require('./db');
 const logger = createLogger(global.logger, 'db.messages');
+
+// Reads never pass a createdAt newer than now - LAG. createdAt is stamped by mongod ($$NOW) in
+// the same operation that commits the document, so no writer can commit "in the past" after a
+// stall; the lag covers the remaining gap between that stamp and the moment a concurrent reader
+// can observe the row (measured without it: 6-35 lost per 5000 at 40 writers). The 3 s poll
+// hides the lag. Service and DB hosts are assumed NTP-synced (createdAt is the DB clock, the
+// horizon is the service clock). ponytail: a fixed 2 s; a config knob if a deployment ever
+// sees multi-second replication/commit latency.
+const VISIBILITY_LAG_MS = 2000;
+const visibleBefore = () => new Date(Date.now() - VISIBILITY_LAG_MS);
+
+// Per-page byte budget. A page of 1000 x 16 MB documents materialized by toArray() OOMs the
+// worker and res.json() throws RangeError after the pointer already moved (messages lost).
+// The first document is always included so the pointer keeps progressing.
+const PAGE_MAX_BYTES = 4 * 1024 * 1024;
 
 /**
  * Gets the collections for message operations.
@@ -43,11 +59,15 @@ async function getCollections() {
 const defaultMeta = {
   resetAt: new Date(0),
   order: "FIFO",           // Default ordering is FIFO.
-  allowPlayerWrites: true    // By default, players can write.
+  // Player writes are opt-in through Meta (AllowPlayerWrites=1), as the docs and the mod's
+  // UQueueMeta default already say. `true` here let any player token write into every queue
+  // that never had Meta posted (server-only command/event queues included).
+  allowPlayerWrites: false
 };
 
 /**
- * Builds a query matching messages strictly after a (createdAt, _id) cursor.
+ * Builds a query matching messages strictly after a (createdAt, _id) cursor and
+ * older than the visibility horizon.
  *
  * The read pointer is a compound cursor rather than a bare timestamp: multiple
  * messages can share the same createdAt millisecond, and a plain
@@ -63,20 +83,51 @@ const defaultMeta = {
  * @param {string} Queue
  * @param {Date} time - The cursor's createdAt.
  * @param {ObjectId|null} cursorId - The cursor's _id, or null for no tiebreak.
+ * @param {Date} [before] - Upper bound (exclusive); defaults to now - VISIBILITY_LAG_MS.
  * @returns {Object} A MongoDB filter.
  */
-function buildAfterCursorQuery(Mod, Queue, time, cursorId) {
+function buildAfterCursorQuery(Mod, Queue, time, cursorId, before = visibleBefore()) {
   if (!cursorId) {
-    return { Mod, Queue, createdAt: { $gt: time } };
+    return { Mod, Queue, createdAt: { $gt: time, $lt: before } };
   }
   return {
     Mod,
     Queue,
+    createdAt: { $lt: before },
     $or: [
       { createdAt: { $gt: time } },
       { createdAt: time, _id: { $gt: cursorId } }
     ]
   };
+}
+
+// Drains a find() cursor into a page, stopping once the budget is spent (the first document
+// always ships). Breaking out of for-await closes the cursor, so nothing past the page is loaded.
+async function takePage(cursor) {
+  const page = [];
+  let bytes = 0;
+  for await (const doc of cursor) {
+    bytes += BSON.calculateObjectSize(doc);
+    if (page.length && bytes > PAGE_MAX_BYTES) break;
+    page.push(doc);
+  }
+  return page;
+}
+
+// Loads the reader's pointer doc. Server pointers moved from the label ("Server"/"<label>") to
+// a per-key id; on a key's first read under the new id, seed it from the legacy doc so an
+// upgraded install continues where it was instead of replaying the whole queue since resetAt.
+async function loadStatus(playerStatus, key, legacyGuid) {
+  const status = await playerStatus.findOne(key);
+  if (status || !legacyGuid) return status;
+  const legacy = await playerStatus.findOne({ ...key, playerGuid: legacyGuid });
+  if (!legacy) return null;
+  try {
+    await playerStatus.insertOne({ ...key, lastRead: legacy.lastRead, lastReadId: legacy.lastReadId || null });
+  } catch (err) {
+    if (err.code !== 11000) throw err; // a concurrent first read seeded it: use theirs
+  }
+  return playerStatus.findOne(key);
 }
 
 /**
@@ -111,9 +162,10 @@ async function getQueueMeta(Mod, Queue) {
   try {
     const meta = await messagesMeta.findOne({ Mod, Queue });
     if (meta) {
-      meta.resetAt = meta.resetAt ? new Date(meta.resetAt) : new Date(0);
       logger.debug(`getQueueMeta: Retrieved meta for Mod: ${Mod} Queue: ${Queue}`);
-      return meta;
+      // Defaults fill whatever a partial upsert left out: a Reset on a queue that never had
+      // Meta stored {resetAt} alone, and order/allowPlayerWrites came back undefined.
+      return { Mod, Queue, ...defaultMeta, ...meta, resetAt: meta.resetAt ? new Date(meta.resetAt) : new Date(0) };
     }
     logger.debug(`getQueueMeta: No meta found for Mod: ${Mod} Queue: ${Queue}, returning defaults`);
     return { Mod, Queue, ...defaultMeta };
@@ -147,6 +199,18 @@ async function updateQueueMeta(Mod, Queue, metaData) {
     logger.error(`updateQueueMeta: Error updating meta for Mod: ${Mod} Queue: ${Queue}: ${error.message}`, { error });
     throw error;
   }
+}
+
+/**
+ * First server write on an unpinned queue: pins its message kind atomically. Two concurrent
+ * server writes of different kinds both see "unpinned"; the conditional update lets only one win.
+ * @returns {Promise<string>} the kind that holds after the call (compare with yours).
+ */
+async function pinQueueKind(Mod, Queue, kind) {
+  const { messagesMeta } = await getCollections();
+  await messagesMeta.updateOne({ Mod, Queue }, { $setOnInsert: { kind } }, { upsert: true });
+  await messagesMeta.updateOne({ Mod, Queue, kind: { $in: [null, kind] } }, { $set: { kind } });
+  return (await getQueueMeta(Mod, Queue)).kind;
 }
 
 /**
@@ -213,16 +277,17 @@ async function updatePlayerStatus(Mod, Queue, playerGuid, lastRead) {
 async function insertMessage(Mod, Queue, Actor, Message) {
   const { messages } = await getCollections();
   try {
-    const doc = {
-      Mod,
-      Actor,
-      Queue,
-      Message,
-      createdAt: new Date()
-    };
-    const result = await messages.insertOne(doc);
-    logger.info(`insertMessage: Message inserted`, { Mod, Queue, Actor, insertedId: result.insertedId });
-    return result.insertedId;
+    // Pipeline upsert so createdAt is the DB server's clock at commit time ($$NOW), not a Node
+    // timestamp taken before a possibly stalled insert. $literal keeps "$x" strings and user
+    // objects from being read as aggregation expressions.
+    const _id = new ObjectId();
+    await messages.updateOne(
+      { _id },
+      [{ $set: { Mod: { $literal: Mod }, Actor: { $literal: Actor }, Queue: { $literal: Queue }, Message: { $literal: Message }, createdAt: '$$NOW' } }],
+      { upsert: true }
+    );
+    logger.info(`insertMessage: Message inserted`, { Mod, Queue, Actor, insertedId: _id });
+    return _id;
   } catch (error) {
     logger.error(`insertMessage: Error inserting message for Mod: ${Mod} Queue: ${Queue}: ${error.message}`, { error });
     throw error;
@@ -310,14 +375,15 @@ async function advanceReadPointer(playerStatus, key, status, newest) {
  * @param {Date} resetAt - The queue's reset timestamp.
  * @param {number} sortOrder - 1 for ascending (FIFO) or -1 for descending (LIFO).
  * @param {number} limit - Maximum number of Messages to return (-1 for no limit).
+ * @param {string} [legacyGuid] - Pre-upgrade pointer id to seed from on first read (servers).
  * @returns {Promise<Object>} An object containing { messages: Array, newPointer: Date }
  */
-async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sortOrder, limit) {
+async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sortOrder, limit, legacyGuid) {
   const { messages, playerStatus } = await getCollections();
-  
+
   try {
     // Get the current player status and resolve the compound (time, _id) cursor.
-    const status = await playerStatus.findOne({ Mod, Queue, playerGuid });
+    const status = await loadStatus(playerStatus, { Mod, Queue, playerGuid }, legacyGuid);
     const cursor0 = resolveCursor(status, resetAt);
 
     // Query for messages strictly after the cursor. Sort tiebreaks on _id in
@@ -333,8 +399,7 @@ async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sor
     // within each page; delivery stays complete across pages. (Newest-first WITH
     // skipping is skipToLatest / readLatestMessagesAndUpdatePointer.)
     const effectiveLimit = limit === -1 ? 1000 : Math.min(limit, 1000);
-    let cursor = messages.find(query).sort({ createdAt: 1, _id: 1 }).limit(effectiveLimit);
-    const msgs = await cursor.toArray();
+    const msgs = await takePage(messages.find(query).sort({ createdAt: 1, _id: 1 }).limit(effectiveLimit));
 
     if (msgs.length === 0) {
       return { messages: [], newPointer: null };
@@ -376,31 +441,32 @@ async function readMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, sor
  * @param {string} playerGuid - The player's GUID (or "Server" for server reads).
  * @param {Date} resetAt - The queue's reset timestamp.
  * @param {number} limit - Maximum number of latest messages to return.
+ * @param {string} [legacyGuid] - Pre-upgrade pointer id to seed from on first read (servers).
  * @returns {Promise<Object>} An object containing { messages: Array, newPointer: Date }
  */
-async function readLatestMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, limit) {
+async function readLatestMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetAt, limit, legacyGuid) {
   const { messages, playerStatus } = await getCollections();
-  
+
   try {
     // Get the current player status and resolve the compound (time, _id) cursor.
-    const status = await playerStatus.findOne({ Mod, Queue, playerGuid });
+    const status = await loadStatus(playerStatus, { Mod, Queue, playerGuid }, legacyGuid);
     const cursor0 = resolveCursor(status, resetAt);
 
     // Query for unread messages after the cursor, sorted newest first.
     const query = buildAfterCursorQuery(Mod, Queue, cursor0.time, cursor0.id);
 
-    // Get the latest N messages (sorted by createdAt/_id descending = newest first)
+    // Get the latest N messages (sorted by createdAt/_id descending = newest first). The byte
+    // budget trims the OLDEST of the N, which this mode skips anyway.
     const effectiveLimit = Math.min(limit, 1000);
-    const latestMsgs = await messages.find(query)
+    const latestMsgs = await takePage(messages.find(query)
       .sort({ createdAt: -1, _id: -1 })
-      .limit(effectiveLimit)
-      .toArray();
+      .limit(effectiveLimit));
 
     if (latestMsgs.length === 0) {
-      // No messages, but update pointer to current time to skip any future old
-      // messages. Clear lastReadId: the synthetic "now" timestamp has no
+      // No messages, but update pointer to the visibility horizon to skip any
+      // future old messages. Clear lastReadId: the synthetic timestamp has no
       // associated message, so there is nothing to tiebreak on.
-      const now = new Date();
+      const now = visibleBefore();
       await playerStatus.updateOne(
         { Mod, Queue, playerGuid },
         { $set: { lastRead: now, lastReadId: null } },
@@ -444,11 +510,13 @@ async function readLatestMessagesAndUpdatePointer(Mod, Queue, playerGuid, resetA
  * @returns {Promise<Date>} The new reset timestamp.
  */
 async function resetQueue(Mod, Queue) {
-  const now = new Date();
+  const { messagesMeta } = await getCollections();
   try {
-    await updateQueueMeta(Mod, Queue, { resetAt: now });
-    logger.info(`resetQueue: Queue reset`, { Mod, Queue, resetTime: now });
-    return now;
+    // Same clock as createdAt (DB server, $$NOW) so "everything existing is read" is exact.
+    await messagesMeta.updateOne({ Mod, Queue }, [{ $set: { resetAt: '$$NOW' } }], { upsert: true });
+    const { resetAt } = await getQueueMeta(Mod, Queue);
+    logger.info(`resetQueue: Queue reset`, { Mod, Queue, resetTime: resetAt });
+    return resetAt;
   } catch (error) {
     logger.error(`resetQueue: Error resetting queue for Mod: ${Mod} Queue: ${Queue}: ${error.message}`, { error });
     throw error;
@@ -510,6 +578,7 @@ async function getQueueStats(Mod, Queue) {
 module.exports = {
   getQueueMeta,
   updateQueueMeta,
+  pinQueueKind,
   resetQueue,
   getPlayerStatus,
   updatePlayerStatus,
@@ -519,7 +588,10 @@ module.exports = {
   readLatestMessagesAndUpdatePointer,
   purgeOldMessages,
   getQueueStats,
+  visibleBefore,
   // Exported for unit testing of the compound-cursor pagination logic.
   buildAfterCursorQuery,
-  resolveCursor
+  resolveCursor,
+  VISIBILITY_LAG_MS,
+  PAGE_MAX_BYTES
 };

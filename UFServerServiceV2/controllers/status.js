@@ -1,7 +1,7 @@
 const {Router} = require('express');
-const { MongoClient } = require("mongodb");
+const { getDb } = require('../models/db');
 const {CheckAuth,CheckServerAuth} = require('../auth/utils');
-const {isArray,GenerateLimiter, createLogger} = require('../utils');
+const {GenerateLimiter, createLogger} = require('../utils');
 const logger = createLogger(global.logger, 'status');
 
 const router = Router();
@@ -18,15 +18,14 @@ router.get('/', (req, res)=>{
 
 async function runStatusCheck(req, res, auth) {
     const { noLog } = req.query;
-    const client = new MongoClient(global.config.DBServer);
     var returnError = "NoAuth"
     if (CheckServerAuth(auth) || (await CheckAuth(auth, true))){
         returnError = "noerror"
     }
     try{
-        // Connect the client to the server       
-        await client.connect(); 
-        const db = client.db(global.config.DB);
+        // Shared pool (models/db): the old per-call `new MongoClient` + close cost a full
+        // connection handshake on every status poll.
+        const db = await getDb();
         var collection = db.collection("Globals");
         var query = { Mod: "UniversalApiStatus"};
         const options = { upsert: true };
@@ -43,13 +42,9 @@ async function runStatusCheck(req, res, auth) {
             if(!noLog) logger.warn("Database Write Error", { operation: "status check" });
         }
     }catch(err){
-        console.log(err);
         res.status(500);
         res.json({Status: "Error", Error: `Error: ${err}`, Version: global.APIVERSION, Discord: global.DISCORDSTATUS, OpenAI: global.OPENAISTATUS });
         if(!noLog) logger.warn("Status check error", { error: err.message, stack: err.stack });
-    }finally{
-        // Ensures that the client will close when you finish/error
-        client.close();
     }
 }
 

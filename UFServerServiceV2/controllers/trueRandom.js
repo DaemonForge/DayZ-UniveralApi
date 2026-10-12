@@ -1,11 +1,19 @@
 const { Router } = require('express');
 const { Agent } = require('undici');
-const { GenerateLimiter, createLogger } = require('../utils');
+const { GenerateLimiter, createLogger, onShutdown } = require('../utils');
 const logger = createLogger(global.logger, 'random');
 const { requirePlayerOrServerAuth } = require("../auth/utils");
 const cluster = require('cluster');
 const fs = require('fs').promises;
 const path = require('path');
+const { randomFillSync } = require('crypto');
+
+// Fallback when the quantum pool runs short. CSPRNG, not Math.random: a player can pull 4096 raw
+// outputs per request, enough to recover xorshift128+ state and predict what the game server
+// gets next. Same int32 range as the pool (-2^31..2^31-1).
+function csprngInts(count) {
+    return count > 0 ? Array.from(randomFillSync(new Int32Array(count))) : [];
+}
 
 // Agent for fetch() that ignores SSL errors (ANU's cert is expired).
 // Scoped to the ANU quantum fetch ONLY (passed as a per-request dispatcher) -
@@ -26,7 +34,6 @@ const QUANTUM_BATCH_SIZE = 512; // Reduced batch size for quantum fetches
 
 // Persistence configuration
 const POOL_FILE = path.join(global.SAVEPATH || '.', 'data', 'randomPool.json');
-const POOL_SAVE_INTERVAL = 15 * 60 * 1000; // Save every 15 minutes
 const POOL_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // Pool data expires after 7 days
 
 const router = Router();
@@ -34,7 +41,7 @@ const router = Router();
 // Persistence tracking
 let lastSaveTimestamp = 0;
 let lastSaveCount = 0;
-let saveInProgress = false;
+let savePromise = null; // in-flight save; a second caller (the shutdown hook) awaits it instead of skipping
 
 /**
  * Load random number pool from disk on startup (async, non-blocking)
@@ -43,6 +50,9 @@ let saveInProgress = false;
 async function loadRandomPool() {
     try {
         const data = await fs.readFile(POOL_FILE, 'utf8');
+        // A snapshot is consumed at most once: numbers served between the last save and an unclean
+        // exit are in this file too, and a second boot from it would hand them out again.
+        await fs.unlink(POOL_FILE).catch(() => {});
         const { numbers, savedAt, consumedCount } = JSON.parse(data);
         
         const age = Date.now() - savedAt;
@@ -81,20 +91,20 @@ async function loadRandomPool() {
  * Save random number pool to disk (async, non-blocking)
  * Tracks consumed count to prevent any possibility of reusing numbers
  */
-async function saveRandomPool() {
-    if (saveInProgress) {
-        logger.debug('Save already in progress, skipping');
-        return;
+function saveRandomPool() {
+    if (!savePromise) {
+        savePromise = writeRandomPool().finally(() => { savePromise = null; });
     }
-    
+    return savePromise;
+}
+
+async function writeRandomPool() {
     // Don't save if pool is empty
     if (randomNumbers.length === 0) {
         logger.debug('Pool is empty, skipping save');
         return;
     }
-    
-    saveInProgress = true;
-    
+
     try {
         // Ensure data directory exists
         const dataDir = path.dirname(POOL_FILE);
@@ -113,8 +123,10 @@ async function saveRandomPool() {
             poolSize: currentCount
         };
         
-        await fs.writeFile(POOL_FILE, JSON.stringify(saveData), 'utf8');
-        
+        // Temp + rename: an exit mid-write can no longer leave a truncated pool file behind.
+        await fs.writeFile(POOL_FILE + '.tmp', JSON.stringify(saveData), 'utf8');
+        await fs.rename(POOL_FILE + '.tmp', POOL_FILE);
+
         lastSaveTimestamp = saveData.savedAt;
         lastSaveCount = currentCount;
         
@@ -124,8 +136,6 @@ async function saveRandomPool() {
         });
     } catch (err) {
         logger.warn('Failed to save random pool', { error: err.message });
-    } finally {
-        saveInProgress = false;
     }
 }
 
@@ -184,17 +194,13 @@ if (cluster.isMaster) {
             let qNumbers = await requestNumbers(count);
             let numbers = qNumbers;
             let usedJsRandom = false;
-            // If not enough numbers were returned, fill in the remainder with fallback JS numbers.
+            // If not enough numbers were returned, fill in the remainder from the CSPRNG.
             if (qNumbers.length < count) {
-                const remainingCount = count - qNumbers.length;
                 usedJsRandom = true;
-                for (let i = 0; i < remainingCount; i++) {
-                    const randomInt = Math.floor(Math.random() * 4294967295) - 2147483647;
-                    numbers.push(randomInt);
-                }
+                numbers.push(...csprngInts(count - qNumbers.length));
             }
             if (usedJsRandom) {
-                logger.info(`Fallback: Generated ${count - qNumbers.length} numbers using JavaScript's Math.random`, {
+                logger.info(`Fallback: Generated ${count - qNumbers.length} numbers using the CSPRNG`, {
                     requested: count,
                     quantumProvided: qNumbers.length
                 });
@@ -252,16 +258,12 @@ async function getRandom(req, res) {
             logger.debug(`Master provided ${availableCount} quantum random numbers`, { requested: count, remaining: randomNumbers.length });
         }
         
-        // Use JS's Math.random if more numbers are needed.
+        // Use the CSPRNG if more numbers are needed.
         if (numbers.length < count) {
             const remainingCount = count - numbers.length;
             usedJsRandom = true;
-            
-            for (let i = 0; i < remainingCount; i++) {
-                const randomInt = Math.floor(Math.random() * 4294967295) - 2147483647;
-                numbers.push(randomInt);
-            }
-            logger.debug(`Fallback: Generated ${remainingCount} numbers using Math.random`, { requested: count });
+            numbers.push(...csprngInts(remainingCount));
+            logger.debug(`Fallback: Generated ${remainingCount} numbers using the CSPRNG`, { requested: count });
         }
         
         logger.debug("Request completed for random numbers", { requested: count });
@@ -286,11 +288,7 @@ function AddToInts(ints, hex) {
 
 function fillWithJsRandom(targetArray, count) {
     const capacity = Math.max(0, MAX_POOL_SIZE - targetArray.length);
-    const toGenerate = Math.min(count, capacity);
-    for (let i = 0; i < toGenerate; i++) {
-        const randomInt = Math.floor(Math.random() * 4294967295) - 2147483647;
-        targetArray.push(randomInt);
-    }
+    targetArray.push(...csprngInts(Math.min(count, capacity)));
     return targetArray;
 }
 
@@ -415,26 +413,15 @@ if (cluster.isMaster) {
         logger.error('Failed to load random pool on startup', { error: err.message });
     });
     
-    // Save pool periodically
-    setInterval(() => {
-        saveRandomPool().catch(err => {
-            logger.error('Failed to save random pool', { error: err.message });
-        });
-    }, POOL_SAVE_INTERVAL);
-    
-    // Save on graceful shutdown
-    process.on('SIGTERM', async () => {
-        logger.info('SIGTERM received, saving random pool...');
-        await saveRandomPool();
-        process.exit(0);
-    });
-    
-    process.on('SIGINT', async () => {
-        logger.info('SIGINT received, saving random pool...');
-        await saveRandomPool();
-        process.exit(0);
-    });
-    
+    // No periodic snapshot: a snapshot taken while numbers are still being served is replayed
+    // after an unclean exit (every number served since the save would be handed out again).
+    // The pool is persisted once, at graceful shutdown, and consumed once on load.
+
+    // Save on graceful shutdown. bin.js / main.js own the ONE signal handler and await these
+    // hooks before closeDb()/exit; a private SIGTERM handler here raced it (whichever finished
+    // first exited the process mid-way through the other).
+    onShutdown(saveRandomPool);
+
     // Schedule first run in 90 seconds.
     setTimeout(() => {
         FillRandomNumbers(96);
@@ -453,3 +440,5 @@ if (cluster.isMaster) {
 }
 
 module.exports = router;
+// Seam for test-msgmisc.js (pool persistence is otherwise only reachable through timers/shutdown).
+module.exports._test = { saveRandomPool, loadRandomPool, pool: () => randomNumbers, setPool: (a) => { randomNumbers = a; }, POOL_FILE };
