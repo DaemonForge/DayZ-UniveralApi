@@ -121,6 +121,38 @@ modded class MissionServer extends MissionBase
 	}
 	
 	/**
+	 * Logs the engine's Steam auth verdict for every disconnect that carries authFailed.
+	 * Hooked at OnEvent (not OnClientDisconnectedEvent) because vanilla drops the event
+	 * before that callback when the player object was never created - which is exactly
+	 * the preload window where Steam auth kicks happen.
+	 */
+	override void OnEvent(EventType eventTypeId, Param params)
+	{
+		if (eventTypeId == ClientDisconnectedEventTypeID){
+			ClientDisconnectedEventParams discoParams;
+			if (Class.CastTo(discoParams, params) && discoParams.param4){
+				string guid = "";
+				string who = "null";
+				PlayerIdentity identity = discoParams.param1;
+				if (identity){
+					guid = identity.GetId();
+					who = guid + " steam64=" + identity.GetPlainId() + " name=" + identity.GetName();
+				}
+				string reason = "no player object";
+				PlayerBase player;
+				if (Class.CastTo(player, discoParams.param2)){
+					int kick = player.GetKickOffReason();
+					reason = typename.EnumToString(EClientKicked, kick) + " (" + kick + ")";
+				}
+				string cached;
+				bool hadToken = (guid != "" && UF().GetPlayerAuth(guid, cached));
+				UFLog.Err("[Auth] [SERVER] ENGINE AUTH FAILED for " + who + " - kickReason=" + reason + " logoutTime=" + discoParams.param3 + " ufTokenCached=" + hadToken);
+			}
+		}
+		super.OnEvent(eventTypeId, params);
+	}
+
+	/**
 	 * Called when player disconnects from server.
 	 * Clears cached auth token to ensure fresh token on next connection.
 	 * 
